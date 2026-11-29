@@ -258,6 +258,8 @@ fn encodeCommand(
     var group_order = false;
     var patches: jxl.patches.enc_patches.PatchOverride = .default;
     var distance: f32 = 0;
+    var epf_iters: u32 = 0;
+    var photon_noise_iso: f32 = 0;
     var positional: [2][]const u8 = undefined;
     var num_positional: usize = 0;
     var i: usize = 0;
@@ -369,6 +371,19 @@ fn encodeCommand(
                 f32,
                 args[i],
             ) catch return error.InvalidDistance;
+        } else if (std.mem.eql(u8, arg, "--epf")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            epf_iters = try std.fmt.parseInt(u32, args[i], 10);
+            if (epf_iters > 3) return error.InvalidEpfIters;
+        } else if (std.mem.eql(u8, arg, "--photon-noise")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            photon_noise_iso = std.fmt.parseFloat(
+                f32,
+                args[i],
+            ) catch return error.InvalidNoiseParams;
+            if (photon_noise_iso < 0) return error.InvalidNoiseParams;
         } else if (std.mem.eql(u8, arg, "--icc")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -421,6 +436,8 @@ fn encodeCommand(
         .patches = patches,
         .group_order = group_order,
         .distance = distance,
+        .epf_iters = epf_iters,
+        .photon_noise_iso = photon_noise_iso,
     };
 
     if (jxl.pnm.isPfm(input)) {

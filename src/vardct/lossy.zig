@@ -58,6 +58,9 @@ const ac_coefficient = @import("ac_coefficient.zig");
 const quant_mod = @import("quant.zig");
 const transform_lossy = @import("transform_lossy.zig");
 const opsin_mod = @import("opsin.zig");
+const epf_mod = @import("epf.zig");
+const noise_mod = @import("noise.zig");
+const nlee = @import("../base/nlee.zig");
 
 const Allocator = std.mem.Allocator;
 const BitReader = bit_io.BitReader;
@@ -89,6 +92,17 @@ pub const LossyEncodeOptions = struct {
     /// Custom (learned) coefficient orders (on by default like cjxl at
     /// the default effort).
     coeff_orders: bool = true,
+    /// cjxl `--epf` (0..3, default off in this port like the pre-round
+    /// behavior): the loop filter is a decoder-side-only stage, so the
+    /// encoder only writes the frame-header params.
+    epf_iters: u32 = 0,
+    /// cjxl `--photon_noise_iso`: film-grain noise synthesis (the LUT
+    /// rides the DC global section, the kNoise flag the frame header).
+    photon_noise_iso: f32 = 0,
+    /// cjxl `--resampling` for the lossy path (1/2/4/8): the input is
+    /// box-downsampled (linear space) and the frame coded at
+    /// `DivCeil(size, factor)` with the NLEE upsampling factor.
+    resampling: u32 = 1,
 };
 
 // ---------------------------------------------------------------------------
@@ -263,6 +277,65 @@ pub fn buildXybPlanes(
             planes[0][y * xsize + x] = xyb[0];
             planes[1][y * xsize + x] = xyb[1];
             planes[2][y * xsize + x] = xyb[2];
+        }
+    }
+    return planes;
+}
+
+/// `buildXybPlanes` with an integral downsampling factor applied in
+/// linear space first (the encoder-side half of `--resampling`; libjxl
+/// downsamples the opsin image with `DownsampleImage`, this port uses the
+/// same box filter as its modular path — an encoder-side quality choice,
+/// the codestream only records the factor).
+pub fn buildXybPlanesDownsampled(
+    allocator: Allocator,
+    xsize: usize,
+    ysize: usize,
+    bitdepth: u8,
+    src: anytype,
+    comptime sample: fn (@TypeOf(src), usize, usize, usize) u16,
+    factor: usize,
+) ![3][]f32 {
+    const coded_w = std.math.divCeil(usize, xsize, factor) catch 1;
+    const coded_h = std.math.divCeil(usize, ysize, factor) catch 1;
+    const maxval: f32 = @floatFromInt((@as(u64, 1) << @intCast(bitdepth)) - 1);
+    var planes: [3][]f32 = undefined;
+    errdefer for (&planes) |p| {
+        if (p.len != 0) allocator.free(p);
+    };
+    for (&planes) |*p| {
+        p.* = try allocator.alloc(f32, coded_w * coded_h);
+        @memset(p.*, 0);
+    }
+    for (0..coded_h) |y| {
+        for (0..coded_w) |x| {
+            var sums: [3]f32 = .{ 0, 0, 0 };
+            var cnt: usize = 0;
+            var iy: usize = 0;
+            while (iy < factor) : (iy += 1) {
+                const yy = y * factor + iy;
+                if (yy >= ysize) break;
+                var ix: usize = 0;
+                while (ix < factor) : (ix += 1) {
+                    const xx = x * factor + ix;
+                    if (xx >= xsize) break;
+                    for (0..3) |c| {
+                        sums[c] += opsin_mod.srgbToLinear(
+                            @as(f32, @floatFromInt(sample(src, xx, yy, c))) / maxval,
+                        );
+                    }
+                    cnt += 1;
+                }
+            }
+            const lin = [3]f32{
+                sums[0] / @as(f32, @floatFromInt(cnt)),
+                sums[1] / @as(f32, @floatFromInt(cnt)),
+                sums[2] / @as(f32, @floatFromInt(cnt)),
+            };
+            const xyb = opsin_mod.linearRgbToXyb(lin[0], lin[1], lin[2]);
+            planes[0][y * coded_w + x] = xyb[0];
+            planes[1][y * coded_w + x] = xyb[1];
+            planes[2][y * coded_w + x] = xyb[2];
         }
     }
     return planes;
@@ -535,11 +608,18 @@ pub fn encodeLossyFrame(
     frame.frame_type = .regular;
     frame.color_transform = .xyb;
     frame.flags = if (pd != null) frame_mod.Flags.kPatches else 0;
+    if (opts.photon_noise_iso > 0) {
+        frame.flags |= frame_mod.Flags.kNoise;
+    }
     frame.is_last = true;
-    frame.upsampling = 1;
+    frame.upsampling = opts.resampling;
     frame.x_qm_scale = 2;
     frame.b_qm_scale = 2;
-    frame.loop_filter = .{ .gab = true, .epf_iters = 0 };
+    frame.loop_filter = .{
+        .gab = true,
+        .epf_iters = opts.epf_iters,
+        .nonserialized_is_modular = false,
+    };
     try frame.write(&metadata, writer);
 
     // --- Modular stream images: VarDCTDC, ACMetadata, RAW quant table ---
@@ -865,6 +945,16 @@ pub fn encodeLossyFrame(
         const sec = &sections.items[0];
         if (pd) |p| {
             try p.encode(sec);
+        }
+        if (opts.photon_noise_iso > 0) {
+            // EncodeNoise right after the patch dictionary: the noise LUT
+            // of `SimulatePhotonNoise` (cjxl --photon_noise_iso).
+            const params = noise_mod.simulatePhotonNoise(
+                xsize,
+                ysize,
+                opts.photon_noise_iso,
+            );
+            try params.write(sec);
         }
         var ddc = quant_mod.DequantDC{}; // all_default
         try ddc.write(sec);
@@ -1388,27 +1478,39 @@ pub fn decodeLossyFrame(
     if (frame.encoding != .var_dct) return error.UnsupportedVarDct;
     if (frame.frame_type != .regular) return error.UnsupportedFrameFeatures;
     if (!frame.is_last) return error.UnsupportedFrameFeatures;
-    if (frame.upsampling != 1) return error.UnsupportedFrameFeatures;
+    if (frame.upsampling != 1 and frame.upsampling != 2 and
+        frame.upsampling != 4 and frame.upsampling != 8)
+    {
+        return error.UnsupportedFrameFeatures;
+    }
     if (frame.passes.num_passes != 1) return error.UnsupportedFrameFeatures;
     if (frame.color_transform != .xyb) return error.UnsupportedColorTransform;
-    if (frame.loop_filter.epf_iters != 0) return error.UnsupportedFrameFeatures;
+    // EPF (any iters) is handled below via the ACMetadata sigma inputs;
+    // custom weight/sigma/sharpness fields were already rejected by
+    // `LoopFilter.read`, so the parameters are the format defaults.
+    if (frame.loop_filter.epf_iters > 3) return error.UnsupportedFrameFeatures;
     if (metadata.numExtraChannels() != 0) return error.UnsupportedFrameFeatures;
     if (frame.custom_size_or_origin) return error.UnsupportedFrameFeatures;
     if (frame.flags &
-        (frame_mod.Flags.kNoise |
-            frame_mod.Flags.kSplines |
+        (frame_mod.Flags.kSplines |
             frame_mod.Flags.kUseDcFrame) != 0)
     {
         return error.UnsupportedFrameFeatures;
     }
     const wants_patches = frame.flags & frame_mod.Flags.kPatches != 0;
+    const wants_noise = frame.flags & frame_mod.Flags.kNoise != 0;
+    const epf_iters = frame.loop_filter.epf_iters;
+    const upsampling: usize = @intCast(frame.upsampling);
 
-    const fd = FrameDim.initVarDct(
+    const fd = FrameDim.initVarDctU(
         xsize,
         ysize,
         0,
         0,
+        upsampling,
     );
+    const coded_w = fd.xsize;
+    const coded_h = fd.ysize;
     const num_toc = section_sizes.len;
     const single_section = num_toc == 1;
 
@@ -1455,6 +1557,13 @@ pub fn decodeLossyFrame(
     defer ac_code.deinit(allocator);
     var ac_context_map: std.ArrayList(u8) = .empty;
     defer ac_context_map.deinit(allocator);
+    var noise_params = noise_mod.NoiseParams{};
+    var epf_sharp: []u8 = &.{};
+    var sharp_ok = false;
+    defer if (sharp_ok) allocator.free(epf_sharp);
+    var sigma: []f32 = &.{};
+    var sigma_ok = false;
+    defer if (sigma_ok) allocator.free(sigma);
 
     // --- DC global ---
     {
@@ -1474,6 +1583,11 @@ pub fn decodeLossyFrame(
             var uses_ec = false;
             try pd.decode(sec, fd.xsize_blocks * 8, fd.ysize_blocks * 8, 0, refs, &uses_ec);
             if (uses_ec) return error.UnsupportedFrameFeatures;
+        }
+        if (wants_noise) {
+            // DecodeNoise: the 8-entry strength LUT rides the DC global
+            // section right after the patch dictionary.
+            try noise_params.read(sec);
         }
         try ddc.read(sec);
         var qp = quant_mod.QuantizerParams{};
@@ -1557,6 +1671,13 @@ pub fn decodeLossyFrame(
     qf_field = try allocator.alloc(i32, fd.xsize_blocks * fd.ysize_blocks);
     @memset(qf_field, 1);
     qf_ok = true;
+    if (epf_iters > 0) {
+        epf_sharp = try allocator.alloc(u8, fd.xsize_blocks * fd.ysize_blocks);
+        @memset(epf_sharp, 0);
+        sharp_ok = true;
+        sigma = try allocator.alloc(f32, fd.xsize_blocks * fd.ysize_blocks);
+        sigma_ok = true;
+    }
 
     cfl.map_w = (fd.xsize_blocks + 7) >> 3;
     cfl.map_h = (fd.ysize_blocks + 7) >> 3;
@@ -1724,13 +1845,16 @@ pub fn decodeLossyFrame(
                 if (qf < 0 or qf >= quant_mod_kQuantMax())
                     return error.InvalidQuantField;
             }
-            // Unpack the qf field and DC buckets row-wise.
+            // Unpack the qf field, EPF sharpness and DC buckets row-wise.
             var num: usize = 0;
             for (0..r.ysize) |y| {
                 for (0..r.xsize) |x| {
                     const sharpness = img.channels.items[3].row(y)[x];
                     if (sharpness < 0 or sharpness >= 8)
                         return error.UnsupportedFrameFeatures;
+                    if (sharp_ok)
+                        epf_sharp[(r.y0 + y) * fd.xsize_blocks + r.x0 + x] =
+                            @intCast(sharpness);
                     const qf = img.channels.items[2].row(1)[num];
                     qf_field[(r.y0 + y) * fd.xsize_blocks + r.x0 + x] = 1 +
                         std.math.clamp(
@@ -1778,6 +1902,21 @@ pub fn decodeLossyFrame(
                 }
             }
         }
+    }
+
+    // EPF sigma (epf.cc ComputeSigma, DCT-8 subset) from the completed
+    // quant field and sharpness maps.
+    if (epf_iters > 0) {
+        const lf_params = epf_mod.LoopFilterParams{};
+        epf_mod.computeSigmaDct8(
+            sigma,
+            fd.xsize_blocks,
+            fd.ysize_blocks,
+            epf_sharp,
+            qf_field,
+            quantizer.?.global_scale_float,
+            &lf_params,
+        );
     }
 
     // Adaptive DC smoothing (between DC and AC processing).
@@ -1843,12 +1982,19 @@ pub fn decodeLossyFrame(
     }
 
     // --- Reconstruction: XYB planes ---
+    // The planes live on the coded grid (`coded_w x coded_h`); with
+    // upsampling > 1 the NLEE upsampling stage mirrors its taps at the
+    // coded image bounds exactly like the modular path (the render
+    // pipeline overwrites the padded block data at the borders before
+    // the upsampler reads it), so no padded plane is needed.
+    const plane_w = if (upsampling != 1) coded_w else xsize;
+    const plane_h = if (upsampling != 1) coded_h else ysize;
     var xyb: [3][]f32 = undefined;
     var xyb_ok = false;
     errdefer if (xyb_ok) for (&xyb) |p| allocator.free(p);
     defer if (xyb_ok) for (&xyb) |p| allocator.free(p);
     for (&xyb) |*p| {
-        p.* = try allocator.alloc(f32, xsize * ysize);
+        p.* = try allocator.alloc(f32, plane_w * plane_h);
         @memset(p.*, 0);
     }
     xyb_ok = true;
@@ -1965,10 +2111,10 @@ pub fn decodeLossyFrame(
                     const px0 = (rect.x0 + bx) * 8;
                     const py0 = (rect.y0 + by) * 8;
                     var yy: usize = 0;
-                    while (yy < 8 and py0 + yy < ysize) : (yy += 1) {
+                    while (yy < 8 and py0 + yy < plane_h) : (yy += 1) {
                         var xx: usize = 0;
-                        while (xx < 8 and px0 + xx < xsize) : (xx += 1) {
-                            xyb[c][(py0 + yy) * xsize + px0 + xx] = pixels[yy * 8 + xx];
+                        while (xx < 8 and px0 + xx < plane_w) : (xx += 1) {
+                            xyb[c][(py0 + yy) * plane_w + px0 + xx] = pixels[yy * 8 + xx];
                         }
                     }
                 }
@@ -1983,16 +2129,32 @@ pub fn decodeLossyFrame(
         var scratch_ok = false;
         errdefer if (scratch_ok) for (&scratch) |p| allocator.free(p);
         for (&scratch) |*p| {
-            p.* = try allocator.alloc(f32, xsize * ysize);
+            p.* = try allocator.alloc(f32, plane_w * plane_h);
         }
         scratch_ok = true;
         transform_lossy.gaborishInverse(
             xyb,
-            xsize,
-            ysize,
+            plane_w,
+            plane_h,
             scratch,
         );
         for (&scratch) |p| allocator.free(p);
+    }
+
+    // --- EPF (stage_epf.cc: iters >= 3 -> pass 0, >= 1 -> pass 1,
+    // >= 2 -> pass 2; the render-pipeline position is between gaborish
+    // and patches) ---
+    if (epf_iters > 0) {
+        const lf_params = epf_mod.LoopFilterParams{};
+        try epf_mod.applyEpf(
+            allocator,
+            &xyb,
+            plane_w,
+            plane_h,
+            epf_iters,
+            sigma,
+            &lf_params,
+        );
     }
 
     // --- Patches ---
@@ -2001,9 +2163,67 @@ pub fn decodeLossyFrame(
         try pd.applyToFloatImage(
             allocator,
             xyb,
+            plane_w,
+            plane_h,
+            refs,
+        );
+    }
+
+    // --- Upsampling (NLEE) to the full output grid ---
+    // libjxl's upsampling stage mirrors its input taps at the coded
+    // image bounds (GetMirroredY/ApplyXMirroring replace the padded
+    // block data there), so the coded planes are exactly the input.
+    if (upsampling != 1) {
+        const shift: u6 = @intCast(std.math.log2_int(usize, upsampling));
+        const up = nlee.Upsampler.default(shift);
+        var upsampled: [3][]f32 = undefined;
+        var upsampled_ok = false;
+        errdefer if (upsampled_ok) for (&upsampled) |p| allocator.free(p);
+        defer if (upsampled_ok) for (&upsampled) |p| allocator.free(p);
+        for (&upsampled) |*p| {
+            p.* = try allocator.alloc(f32, xsize * ysize);
+            @memset(p.*, 0);
+        }
+        upsampled_ok = true;
+        for (0..3) |c| {
+            try up.upsamplePlane(
+                allocator,
+                xyb[c],
+                coded_w,
+                coded_h,
+                upsampled[c],
+                xsize,
+                ysize,
+            );
+        }
+        for (&xyb) |p| allocator.free(p);
+        xyb = upsampled;
+        // xyb keeps owning the upsampled planes (freed by the existing
+        // defer); the `upsampled` flag only guarded the error path.
+        upsampled_ok = false;
+    }
+
+    // --- Noise (after upsampling, on the XYB planes of the output grid;
+    // the input RNG stream is per 256x256 output-space tile) ---
+    if (wants_noise) {
+        var noise_planes = try noise_mod.generateNoiseInput(
+            allocator,
             xsize,
             ysize,
-            refs,
+            upsampling,
+        );
+        defer for (&noise_planes) |p| allocator.free(p);
+        for (&noise_planes) |*p| {
+            try noise_mod.convolveNoise(allocator, p.*, xsize, ysize);
+        }
+        noise_mod.addNoise(
+            &xyb,
+            xsize,
+            ysize,
+            &noise_params,
+            &noise_planes,
+            cfl_dc_factors[0],
+            cfl_dc_factors[2],
         );
     }
 
@@ -2037,4 +2257,23 @@ fn quant_mod_kQuantMax() i32 {
 
 fn intFromFloatRounded(v: f32) i32 {
     return @intFromFloat(@round(v));
+}
+
+fn envIsSet(name: []const u8) bool {
+    // start parameter (argv/envp) is not available portably; scan
+    // /proc/self/environ on Linux as the debug path.
+    var buf: [64]u8 = undefined;
+    if (name.len >= buf.len) return false;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    var f = std.fs.openFileAbsolute("/proc/self/environ", .{}) catch return false;
+    defer f.close();
+    var data_buf: [16384]u8 = undefined;
+    const n = f.readAll(&data_buf) catch return false;
+    var it = std.mem.splitScalar(u8, data_buf[0..n], 0);
+    while (it.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        if (std.mem.eql(u8, kv[0..eq], name)) return true;
+    }
+    return false;
 }

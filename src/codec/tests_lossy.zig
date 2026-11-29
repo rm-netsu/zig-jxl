@@ -268,3 +268,194 @@ test "lossy: linear float decode output" {
     const v = got.float.at(10, 10, 1);
     try std.testing.expect(v > 0.1 and v < 0.4);
 }
+
+// ---------------------------------------------------------------------------
+// The render-pipeline completion round: EPF, VarDCT upsampling, noise
+// (see CHANGES.md round 12).
+// ---------------------------------------------------------------------------
+
+fn encodeLossyBytesOpts(
+    allocator: Allocator,
+    pb: *const PixelBuffer,
+    opts: encoder.EncodeOptions,
+) ![]u8 {
+    var w = BitWriter.init(allocator);
+    defer w.deinit();
+    try encoder.encodeLossy(allocator, pb, opts, &w);
+    w.zeroPadToByte();
+    return w.takeBytes();
+}
+
+test "lossy EPF roundtrip: epf 1..3 decode and change pixels" {
+    const alloc = std.testing.allocator;
+    var pb = try PixelBuffer.create(alloc, 64, 48, .rgb, false, 8);
+    defer pb.deinit();
+    for (0..pb.ysize) |y| {
+        for (0..pb.xsize) |x| {
+            pb.set(x, y, 0, @intCast((x * 255) / 63));
+            pb.set(x, y, 1, @intCast((y * 255) / 47));
+            pb.set(x, y, 2, @intCast(((x + y) * 255) / 110));
+        }
+    }
+    var decoded_bytes: [4][]u8 = undefined;
+    var decoded: [4]decoder.DecodedImage = undefined;
+    for (0..4) |i| {
+        const epf: u32 = @intCast(i);
+        decoded_bytes[i] = try encodeLossyBytesOpts(alloc, &pb, .{
+            .distance = 1.0,
+            .patches = .off,
+            .effort = 7,
+            .epf_iters = epf,
+        });
+        decoded[i] = try decoder.decode(alloc, decoded_bytes[i], .{});
+    }
+    defer for (&decoded) |*d| d.deinit();
+    defer for (&decoded_bytes) |b| alloc.free(b);
+    for (decoded[1..]) |*d| {
+        try std.testing.expect(d.* == .int);
+        try std.testing.expectEqual(@as(usize, 64), d.int.xsize);
+    }
+    // The loop filter actually changes decoded pixels between epf 0 and
+    // epf 2 (the edge-preserving smoothing acts on the DCT output).
+    var differs = false;
+    for (0..64 * 48 * 3) |i| {
+        if (decoded[0].int.data[i] != decoded[2].int.data[i]) differs = true;
+    }
+    try std.testing.expect(differs);
+}
+
+test "lossy EPF frame header: epf_iters rides the LoopFilter field" {
+    const alloc = std.testing.allocator;
+    var pb = try makeTextImage(alloc, 128, 96);
+    defer pb.deinit();
+    const bytes = try encodeLossyBytesOpts(alloc, &pb, .{
+        .distance = 1.0,
+        .patches = .off,
+        .effort = 7,
+        .epf_iters = 3,
+    });
+    defer alloc.free(bytes);
+    var br = bit_io.BitReader.init(bytes);
+    _ = br.readFixedBits(16);
+    var sh: size_mod.SizeHeader = .{};
+    try sh.read(&br);
+    var metadata = metadata_mod.ImageMetadata.init(alloc);
+    defer metadata.deinit();
+    try metadata.read(&br);
+    var ctd = metadata_mod.CustomTransformData{};
+    try ctd.read(&br, metadata.xyb_encoded);
+    try br.jumpToByteBoundary();
+    var frame = frame_mod.FrameHeader.init(alloc);
+    defer frame.deinit();
+    try frame.read(&metadata, &br);
+    try std.testing.expectEqual(frame_mod.FrameEncoding.var_dct, frame.encoding);
+    try std.testing.expectEqual(@as(u32, 3), frame.loop_filter.epf_iters);
+    try std.testing.expect(frame.loop_filter.gab);
+}
+
+test "lossy resampling roundtrip: coded at half size, full-size output" {
+    const alloc = std.testing.allocator;
+    var pb = try PixelBuffer.create(alloc, 99, 77, .rgb, false, 8);
+    defer pb.deinit();
+    for (0..pb.ysize) |y| {
+        for (0..pb.xsize) |x| {
+            pb.set(x, y, 0, @intCast((x * 255) / 98));
+            pb.set(x, y, 1, @intCast((y * 255) / 76));
+            pb.set(x, y, 2, @intCast(((x * 3 + y) % 256)));
+        }
+    }
+    for ([_]u32{ 2, 4 }) |rs| {
+        const bytes = try encodeLossyBytesOpts(alloc, &pb, .{
+            .distance = 1.0,
+            .patches = .off,
+            .effort = 7,
+            .resampling = rs,
+        });
+        defer alloc.free(bytes);
+        var got = try decoder.decode(alloc, bytes, .{});
+        defer got.deinit();
+        try std.testing.expect(got == .int);
+        try std.testing.expectEqual(@as(usize, 99), got.int.xsize);
+        try std.testing.expectEqual(@as(usize, 77), got.int.ysize);
+        // A smooth gradient at d=1 with 2x/4x resampling still comes
+        // back recognizably (coarser than full-res but bounded).
+        var sum: usize = 0;
+        for (0..77) |y| {
+            for (0..99) |x| {
+                for (0..3) |c| {
+                    const a: usize = @intCast(pb.at(x, y, c));
+                    const b: usize = @intCast(got.int.at(x, y, c));
+                    sum += if (a > b) a - b else b - a;
+                }
+            }
+        }
+        const mean = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(99 * 77 * 3));
+        try std.testing.expect(mean < 24.0);
+    }
+}
+
+test "lossy photon noise roundtrip: kNoise flag and decodable grain" {
+    const alloc = std.testing.allocator;
+    var pb = try PixelBuffer.create(alloc, 64, 48, .rgb, false, 8);
+    defer pb.deinit();
+    for (pb.data) |*v| v.* = 110;
+    const bytes = try encodeLossyBytesOpts(alloc, &pb, .{
+        .distance = 1.0,
+        .patches = .off,
+        .effort = 7,
+        .photon_noise_iso = 100,
+    });
+    defer alloc.free(bytes);
+    var got = try decoder.decode(alloc, bytes, .{});
+    defer got.deinit();
+    try std.testing.expect(got == .int);
+    try std.testing.expectEqual(@as(usize, 64), got.int.xsize);
+    // The kNoise flag rides the VarDCT frame header.
+    var br = bit_io.BitReader.init(bytes);
+    _ = br.readFixedBits(16);
+    var sh: size_mod.SizeHeader = .{};
+    try sh.read(&br);
+    var metadata = metadata_mod.ImageMetadata.init(alloc);
+    defer metadata.deinit();
+    try metadata.read(&br);
+    var ctd = metadata_mod.CustomTransformData{};
+    try ctd.read(&br, metadata.xyb_encoded);
+    try br.jumpToByteBoundary();
+    var frame = frame_mod.FrameHeader.init(alloc);
+    defer frame.deinit();
+    try frame.read(&metadata, &br);
+    try std.testing.expect(frame.flags & frame_mod.Flags.kNoise != 0);
+    // Noise on a constant image: the output varies between pixels.
+    var varying = false;
+    for (0..64 * 48 * 3) |i| {
+        if (got.int.data[i] != got.int.data[0]) varying = true;
+    }
+    try std.testing.expect(varying);
+}
+
+test "lossy EPF + resampling + noise combo roundtrip" {
+    const alloc = std.testing.allocator;
+    var pb = try PixelBuffer.create(alloc, 128, 96, .rgb, false, 8);
+    defer pb.deinit();
+    for (0..96) |y| {
+        for (0..128) |x| {
+            pb.set(x, y, 0, @intCast((x * 255) / 127));
+            pb.set(x, y, 1, @intCast((y * 255) / 95));
+            pb.set(x, y, 2, @intCast(((x + y) % 256)));
+        }
+    }
+    const bytes = try encodeLossyBytesOpts(alloc, &pb, .{
+        .distance = 1.0,
+        .patches = .off,
+        .effort = 7,
+        .epf_iters = 3,
+        .resampling = 2,
+        .photon_noise_iso = 6400,
+    });
+    defer alloc.free(bytes);
+    var got = try decoder.decode(alloc, bytes, .{});
+    defer got.deinit();
+    try std.testing.expect(got == .int);
+    try std.testing.expectEqual(@as(usize, 128), got.int.xsize);
+    try std.testing.expectEqual(@as(usize, 96), got.int.ysize);
+}

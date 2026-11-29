@@ -138,7 +138,9 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
             if (!metadata.xyb_encoded) return error.UnsupportedVarDct;
             if (frame.custom_size_or_origin) return error.UnsupportedFrameFeatures;
 
-            const fd = stream.FrameDim.initVarDct(sh.xsizeOf(), sh.ysizeOf(), 0, 0);
+            // The VarDCT frame is coded at DivCeil(size, upsampling);
+            // the TOC geometry follows the coded grid.
+            const fd = stream.FrameDim.initVarDctU(sh.xsizeOf(), sh.ysizeOf(), 0, 0, frame.upsampling);
             const num_toc = toc_mod.numTocEntries(fd.num_groups, fd.num_dc_groups, 1);
             var toc = try toc_mod.readTocWithPermutation(allocator, num_toc, &br);
             defer toc.deinit(allocator);
@@ -168,6 +170,9 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
         }
 
         if (frame.encoding != .modular) return error.UnsupportedVarDct;
+        // kNoise is only decoded by the VarDCT path (the noise LUT rides
+        // the DC global section); modular noise frames stay rejected.
+        if (frame.flags & frame_mod.Flags.kNoise != 0) return error.UnsupportedFrameFeatures;
         // Modular frames: color transform none, except the XYB reference
         // frames of a lossy (xyb_encoded) codestream (the patch reference
         // frame of the VarDCT path).

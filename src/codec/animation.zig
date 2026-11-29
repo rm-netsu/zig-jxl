@@ -439,6 +439,9 @@ pub fn decodeAnimation(allocator: Allocator, input: []const u8, options: DecodeO
 
 fn checkFrame(frame: *const frame_mod.FrameHeader) DecodeError!void {
     if (frame.encoding != .modular) return error.UnsupportedVarDct;
+        // kNoise is only decoded by the VarDCT path (the noise LUT rides
+        // the DC global section); modular noise frames stay rejected.
+        if (frame.flags & frame_mod.Flags.kNoise != 0) return error.UnsupportedFrameFeatures;
     if (frame.frame_type == .dc_frame) return error.UnsupportedFrameFeatures;
     if (frame.color_transform != .none) return error.UnsupportedColorTransform;
     if (frame.upsampling != 1) return error.UnsupportedFrameFeatures;

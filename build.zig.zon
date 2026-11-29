@@ -1,6 +1,6 @@
 .{
     .name = .jxl,
-    .version = "0.4.0",
+    .version = "0.5.0",
     .fingerprint = 0x19e349691dcf9d1a,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{

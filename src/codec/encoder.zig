@@ -54,6 +54,8 @@ pub const EncodeError = error{
     UnrepresentableFloat,
     FloatExponentOutOfRange,
     FloatLosesPrecision,
+    InvalidEpfIters,
+    InvalidNoiseParams,
 } || Allocator.Error || anyerror;
 
 /// The encoder input surface: integer samples (PNM-style, optional alpha),
@@ -142,6 +144,12 @@ pub const EncodeOptions = struct {
     /// cjxl `-d`: the Butteraugli distance of the lossy VarDCT path
     /// (`encodeLossy`); 0 (the default) keeps the lossless modular path.
     distance: f32 = 0,
+    /// cjxl `--epf` for the lossy path (0..3; default 0 = off, libjxl's
+    /// decoder-side loop filter is only *declared* by the encoder).
+    epf_iters: u32 = 0,
+    /// cjxl `--photon_noise_iso` for the lossy path: film-grain noise
+    /// synthesis (0 = off).
+    photon_noise_iso: f32 = 0,
 };
 
 /// libjxl SpeedTier (enum value = 10 - cjxl effort).
@@ -1152,6 +1160,8 @@ fn pixelAt(pb: *const PixelBuffer, x: usize, y: usize, c: usize) u16 {
 pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: EncodeOptions, writer: *BitWriter) EncodeError!void {
     try checkOpts(opts);
     if (opts.distance <= 0) return error.InvalidDistance;
+    if (opts.epf_iters > 3) return error.InvalidEpfIters;
+    if (opts.photon_noise_iso < 0) return error.InvalidNoiseParams;
     if (pixels.layout != .rgb) return error.UnsupportedLossyInput;
     if (pixels.has_alpha) return error.UnsupportedLossyInput;
     if (pixels.bitdepth == 0 or pixels.bitdepth > 16) return error.UnsupportedBitDepth;
@@ -1159,10 +1169,18 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
 
     const xsize = pixels.xsize;
     const ysize = pixels.ysize;
+    const resampling: usize = @intCast(opts.resampling);
 
-    // 1. XYB opsin planes (zero-padded to whole blocks).
-    var xyb = try lossy_mod.buildXybPlanes(allocator, xsize, ysize, pixels.bitdepth, pixels, pixelAt);
+    // 1. XYB opsin planes (zero-padded to whole blocks); with
+    // `--resampling` the input is box-downsampled in linear space
+    // first (the frame is coded at DivCeil(size, factor)).
+    var xyb = if (resampling == 1)
+        try lossy_mod.buildXybPlanes(allocator, xsize, ysize, pixels.bitdepth, pixels, pixelAt)
+    else
+        try lossy_mod.buildXybPlanesDownsampled(allocator, xsize, ysize, pixels.bitdepth, pixels, pixelAt, resampling);
     defer for (&xyb) |pl| allocator.free(pl);
+    const coded_w = std.math.divCeil(usize, xsize, resampling) catch 1;
+    const coded_h = std.math.divCeil(usize, ysize, resampling) catch 1;
 
     // 2. Patch phase (libjxl enc_heuristics.cc LossyFrameHeuristics:
     // ApplyOverride(patches, speed_tier <= kSquirrel)).
@@ -1180,8 +1198,8 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
         var info = try enc_patches.findTextLikePatchesXyb(
             allocator,
             &xyb,
-            xsize,
-            ysize,
+            coded_w,
+            coded_h,
             opts.patches,
         );
         if (info.items.len != 0) {
@@ -1221,7 +1239,7 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
         // Dictionary + subtraction on the raw XYB planes.
         try phase.pd.setPositions(pp.positions.items, pp.ref_positions.items, pp.blendings.items, 1);
         phase.pd.refs = &phase.refs;
-        try lossy_mod.subtractPatchesXyb(allocator, &phase.pd, xyb, xsize);
+        try lossy_mod.subtractPatchesXyb(allocator, &phase.pd, xyb, coded_w);
         phase.found = true;
 
         // Reference frame bytes.
@@ -1236,7 +1254,7 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
     }
 
     // 3. Frame data (gaborish + DCT + quantization).
-    var data = try lossy_mod.buildFrameData(allocator, &xyb, xsize, ysize, opts.distance);
+    var data = try lossy_mod.buildFrameData(allocator, &xyb, coded_w, coded_h, opts.distance);
     defer data.deinit();
 
     // 4. Codestream: headers, reference frame, main frame.
@@ -1253,6 +1271,9 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
             .patches = opts.patches,
             .effort = opts.effort,
             .coeff_orders = opts.effort >= 3,
+            .epf_iters = opts.epf_iters,
+            .photon_noise_iso = opts.photon_noise_iso,
+            .resampling = opts.resampling,
         },
         writer,
     );

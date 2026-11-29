@@ -81,6 +81,11 @@ Working directory for the scripts: any dir with the test corpus
 - `compare_pfm.py`          - exact float-sample comparer (PFM bottom-up
                             row order, either endianness, PF/Pf)
 
+- `xval_lossy_pipeline.sh`- round 12: the lossy render-pipeline
+  completion. EPF (`--epf 0..3`), VarDCT upsampling (`--resampling 2|4`)
+  and noise (`--photon_noise_iso 100..6400`), standalone and combined
+  (512x384 multi-group, 16-bit, odd sizes, patches+EPF), both
+  directions: port decode == djxl decode on linear PFM (48/48 checks).
 - `xval_lossy_patches.sh`- round 11: lossy VarDCT patches. Port `-d D
   --patches=1|0` files (256x256 + 777x403 multi-group, 8/16-bit,
   d=0.5/1/3) decode within 1.6e-5 of djxl on linear PFM

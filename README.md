@@ -23,7 +23,13 @@ libjxl-API shape cjxl's CLI cannot write), animations for integer
 samples — the cjxl `--patches=0|1` feature), **lossy VarDCT with
 patches** (`-d D`, the XYB patch subset: patch search on the opsin
 image, reference frame, gaborish, DCT-8, adaptive DC smoothing —
-encoder and pixel decoder, djxl-validated to float noise), plus LZ77/RLE
+encoder and pixel decoder, djxl-validated to float noise), the
+**remaining lossy render-pipeline stages** — the **EPF edge-preserving
+filter** (`--epf 0..3`, both directions), **VarDCT upsampling**
+(`--resampling 2|4|8` with `-d`, both directions) and **noise
+synthesis** (`--photon-noise ISO`, the cjxl `--photon_noise_iso`
+model, both directions: the per-frame LUT, the xorshift128+ per-tile
+noise input, the convolve/add stages), plus LZ77/RLE
 in the entropy streams, and
 the **lossless JPEG transcode path (VarDCT)**. The VarDCT implementation is the
 JPEG-recompression subset: kVarDCT frames carrying JPEG DCT coefficients with
@@ -57,6 +63,11 @@ src/
              AC coefficient coding, frame encoder/decoder (ports of
              quant_weights, ac_context, coeff_order, enc_entropy_coder/
              dec_group, enc_frame/dec_frame JPEG paths);
+             epf.zig (the EPF loop filter: ComputeSigma + the three
+             passes of stage_epf.cc, whole-image with mirrored
+             borders), noise.zig (film-grain noise: the LUT bit
+             format, the xorshift128+ noise input of dec_noise.cc,
+             the convolve/add stages and SimulatePhotonNoise);
              lossy.zig (the general lossy VarDCT subset: XYB patch
              frames end-to-end), opsin.zig (XYB <-> linear sRGB +
              the sRGB EOTF), transform_lossy.zig (scaled DCT-8,
@@ -98,6 +109,10 @@ jxltool encode <input.pnm> <output.jxl> [--group-size-shift 0..3]
                   [--patches -1|0|1]   # reference patches (cjxl --patches)
                   [-d/--distance D]    # lossy VarDCT (RGB input, D > 0);
                                        # patches default on at effort >= 7
+                  [--epf 0..3]         # lossy loop filter (cjxl --epf;
+                                       # a decoder-side-only stage)
+                  [--photon-noise ISO] # film-grain noise (cjxl
+                                       # --photon_noise_iso) for -d
 jxltool encode <input.pfm> <output.jxl> [--float16] [encode options]
 jxltool decode <input.jxl> <output.pnm> [--dump-icc <file.icc>] [--linear]
                                         # --linear: PFM output (lossy frames
@@ -326,18 +341,42 @@ palette options mirror cjxl's `--modular_palette_colors` /
   weights, the reference frame is a modular XYB frame quantized onto
   the distance-scaled enc_factors grid, and the subtraction happens in
   float before gaborish — the libjxl `LossyFrameHeuristics` flow).
-  Restrictions: fp32 excluded from the search (32 > 16), resampling 1,
-  no recursive patch dictionaries.
+  Restrictions: fp32 excluded from the search (32 > 16), no recursive
+  patch dictionaries (the search also runs at `--resampling`'s coded
+  size, so patches combine freely with the VarDCT upsampling).
+- **The lossy render-pipeline completion** (both directions,
+  djxl-validated to float noise):
+  - **EPF** (`--epf 0..3`): the decoder-side edge-preserving filter of
+    `stage_epf.cc` — sigma from the ACMetadata quant field and EPF
+    sharpness (`ComputeSigma`), the three passes (iters >= 3 -> the
+    7x7 pass 0, >= 1 -> pass 1, >= 2 -> pass 2) with the sad_mul
+    border scaling and the kMinSigma passthrough; the encoder writes
+    the loop-filter fields.
+  - **VarDCT upsampling** (`--resampling 2|4|8` with `-d`): the frame
+    codes the box-downsampled image at `DivCeil(size, factor)` and the
+    decoder NLEE-upsamples the XYB planes with mirrored taps at the
+    coded image bounds; `cjxl --resampling` files decode identically.
+  - **Noise synthesis** (`--photon-noise ISO`, the `SimulatePhotonNoise`
+    model of cjxl `--photon_noise_iso`): the per-frame 8-entry LUT
+    rides the DC global section; the decoder generates the
+    xorshift128+ noise input per 256x256 output-space tile (seeded
+    `(1, 0, x0, y0)`), runs the zero-sum convolve stage and adds the
+    correlated red/green grain on the XYB planes with the DC-level
+    chroma-from-luma ratios. `cjxl --photon_noise_iso` files decode
+    bit-for-noise identically to djxl.
 - Lossy VarDCT (`-d D`) is the DCT-8 XYB subset: RGB input only (no
-  gray/alpha), EPF off, no noise/splines, single pass, constant quant
-  field (libjxl's `q = 0.79/d` branch — files are valid and
-  djxl-decodable, just larger than cjxl's Butteraugli-driven output).
-  The decoder additionally accepts the matching cjxl subset
-  (`cjxl -d D -e 1 --epf 0`, with or without gaborish/patches —
-  validated pixel-exact to float noise against djxl); default cjxl
-  lossy files (varblocks > 8x8, EPF, adaptive quantization) and the
-  remaining VarDCT shapes (JPEG transcode keeps its own path) are
-  rejected.
+  gray/alpha), single pass, constant quant field (libjxl's
+  `q = 0.79/d` branch — files are valid and djxl-decodable, just
+  larger than cjxl's Butteraugli-driven output). The in-loop filters
+  are complete: gaborish, **EPF** (`--epf 0..3`) and **noise**
+  (`--photon-noise`) work in both directions, and the **VarDCT
+  upsampling** (`--resampling 2|4|8`) uses the same NLEE stages. The
+  decoder accepts the matching cjxl subset (`cjxl -d D -e 1 --epf
+  0..3 [--gaborish 0] [--patches 0|1] [--resampling 2|4|8]
+  [--photon_noise_iso N]`, validated pixel-exact to float noise
+  against djxl); default cjxl lossy files (varblocks > 8x8, adaptive
+  quantization) and the remaining VarDCT shapes (JPEG transcode keeps
+  its own path; splines, kDCFrame progressive DC) are rejected.
 - VarDCT support beyond that remains the JPEG-transcode subset: no
   varblocks > 8x8, no chroma-from-luma for lossy (non-JPEG) encoding,
   and custom coefficient orders / CfL are written only in the shapes
@@ -350,7 +389,7 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Testing
 
-`zig build test` runs 292 tests: unit tests per module plus image
+`zig build test` runs 308 tests: unit tests per module plus image
 roundtrips (solid/gradient/noise × 8/16-bit × gray/RGB/alpha ×
 single/multi-group), float roundtrips (fp32/fp16, HDR-valued, gray/RGB,
 multi-group, responsive), ANS stress roundtrips (random token streams
@@ -369,7 +408,14 @@ codestream shape, effectiveness, the hostile unrepresentable-difference
 failure, the fp32 search skip) and **lossy VarDCT tests** (gradient
 quality, patch roundtrip exactness — glyph pixels survive within a few
 LSBs, codestream shape, patch effectiveness, gray/alpha/distance
-rejections, distance monotonicity, linear float output).
+rejections, distance monotonicity, linear float output), the
+**render-pipeline round** (EPF 1..3 roundtrips + header shape + pixel
+change, VarDCT resampling roundtrips incl. odd sizes, photon-noise
+roundtrip with the kNoise flag and grain variance, EPF+resampling+
+noise combos; the epf.zig/noise.zig unit tests: sigma formula,
+passthrough below kMinSigma, edge preservation vs sub-LSB smoothing,
+LUT bit roundtrip, photon model shape, xorshift128+ seeding vector,
+noise input determinism, zero-sum convolve, addNoise).
 
 External validation (libjxl `cjxl`/`djxl`, see `validation/`): the
 effort ladder and encoder TOC permutations are covered by
@@ -379,7 +425,11 @@ encoder outputs decode pixel-exactly in `djxl` — stills (options matrix),
 float samples value-exactly (fp32/fp16, multi-group, odd sizes, resampling;
 `xval_float.sh`), progressive codestreams (stills, floats, animations;
 `xval_progressive.sh`), ICC, animations and the JPEG transcode (byte-exact JPEG
-reconstruction both directions), and the lossy VarDCT patch round
+reconstruction both directions), the lossy VarDCT render-pipeline
+round (`xval_lossy_pipeline.sh`: `--epf 0..3`, `--resampling 2|4`,
+`--photon_noise_iso 100..6400` and combinations, both directions on
+four geometries incl. 99x77 and 512x384 multi-group — 48/48 checks,
+max diff <= 1e-5 on linear PFM), and the lossy VarDCT patch round
 (`xval_lossy_patches.sh`: port `-d` files decode to within 1.6e-5 of
 djxl on linear PFM, patches shrink text-like images 76-91%, the
 DCT-8-only cjxl subset decodes, default cjxl lossy rejected);

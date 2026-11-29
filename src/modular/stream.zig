@@ -104,17 +104,28 @@ pub const FrameDim = struct {
     }
 
     /// Port of `FrameDimensions::Set` for VarDCT frames (group_size_shift is
-    /// not serialized and fixed at 1 => 256px groups; upsampling is 1).
+    /// not serialized and fixed at 1 => 256px groups; upsampling divides
+    /// the coded size exactly like `Set`: xsize = DivCeil(xsize_upsampled,
+    /// upsampling), blocks padded to a multiple of 8 << max_shift).
     /// `max_hshift`/`max_vshift` are the chroma-subsampling maxima; the block
     /// grid is padded to a multiple of 8 << max_shift.
     pub fn initVarDct(xsize_px: usize, ysize_px: usize, max_hshift: usize, max_vshift: usize) FrameDim {
+        return initVarDctU(xsize_px, ysize_px, max_hshift, max_vshift, 1);
+    }
+
+    /// `initVarDct` with the frame's `upsampling` factor (1/2/4/8): the
+    /// codestream carries the downsampled `DivCeil(size, upsampling)` grid
+    /// and the decoder upsamples after the in-loop filters.
+    pub fn initVarDctU(xsize_px: usize, ysize_px: usize, max_hshift: usize, max_vshift: usize, upsampling: usize) FrameDim {
         var fd = FrameDim{};
         fd.group_dim = kGroupDim;
         fd.dc_group_dim = kGroupDim * kBlockDim;
-        fd.xsize = xsize_px;
-        fd.ysize = ysize_px;
-        fd.xsize_blocks = (bits.divCeil(xsize_px, kBlockDim << @intCast(max_hshift)) << @intCast(max_hshift));
-        fd.ysize_blocks = (bits.divCeil(ysize_px, kBlockDim << @intCast(max_vshift)) << @intCast(max_vshift));
+        fd.xsize_upsampled = xsize_px;
+        fd.ysize_upsampled = ysize_px;
+        fd.xsize = @intCast(bits.divCeil(xsize_px, upsampling));
+        fd.ysize = @intCast(bits.divCeil(ysize_px, upsampling));
+        fd.xsize_blocks = (bits.divCeil(fd.xsize, kBlockDim << @intCast(max_hshift)) << @intCast(max_hshift));
+        fd.ysize_blocks = (bits.divCeil(fd.ysize, kBlockDim << @intCast(max_vshift)) << @intCast(max_vshift));
         fd.xsize_groups = @intCast(bits.divCeil(fd.xsize, kGroupDim));
         fd.ysize_groups = @intCast(bits.divCeil(fd.ysize, kGroupDim));
         fd.num_groups = fd.xsize_groups * fd.ysize_groups;

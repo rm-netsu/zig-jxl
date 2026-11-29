@@ -471,9 +471,13 @@ pub const FrameHeader = struct {
         self.encoding = if (is_modular) .modular else .var_dct;
         self.flags = U64Coder.read(br);
         // kPatches is decoded (the patch dictionary travels in the DC
-        // global section; the still/animation decoders read it); noise,
-        // splines and DC frames remain unsupported.
-        if (self.flags & Flags.kNoise != 0 or self.flags & Flags.kSplines != 0 or
+        // global section; the still/animation decoders read it) and
+        // kNoise is decoded by the VarDCT path (the noise LUT rides the
+        // DC global section); splines and DC frames remain unsupported.
+        // (Noise in *modular* frames stays rejected: libjxl's own encoder
+        // never writes it and the port's modular pipeline has no noise
+        // stage.)
+        if (self.flags & Flags.kSplines != 0 or
             self.flags & Flags.kUseDcFrame != 0)
         {
             return error.UnsupportedFrameFeatures;
