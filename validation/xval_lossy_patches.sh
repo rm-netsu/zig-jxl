@@ -9,13 +9,14 @@
 #  D. cjxl -d D -e 1 --epf 0 [--gaborish 0] --patches=1 (the DCT-8-only
 #     cjxl subset) -> port decode == djxl decode
 #  E. 8-bit PPM outputs agree within +-1 (djxl dithers)
-#  F. default cjxl lossy (varblocks + EPF) is rejected with
-#     UnsupportedFrameFeatures (documented restriction)
+#  F. default cjxl lossy (varblocks + EPF) decodes == djxl
+#     (round 13: the DCT-8-only restriction was lifted)
 set -u
-cd "$(dirname "$0")/.."
-PORT=./zig-out/bin/jxltool
-CJXL=${CJXL:-/tmp/libjxl-build/tools/cjxl}
-DJXL=${DJXL:-/tmp/libjxl-build/tools/djxl}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+PORT="$ROOT/zig-out/bin/jxltool"
+CJXL=${CJXL:-cjxl}
+DJXL=${DJXL:-djxl}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
@@ -162,12 +163,16 @@ for spec in "--patches=1" "--patches=1 --gaborish 0" "--patches=0"; do
   fi
 done
 
-# --------------------------------------------------- F: default cjxl reject
+# ------------------------------------- F: default cjxl lossy decodes
+# (Round 13 lifted the "DCT-8 only" restriction: default cjxl lossy files
+# with varblocks + EPF now decode; check pixel agreement with djxl.)
 $CJXL "$TMP/text_like.ppm" "$TMP/cjxl_default.jxl" -d 1 >/dev/null 2>&1
-if $PORT decode "$TMP/cjxl_default.jxl" "$TMP/x.ppm" >/dev/null 2>&1; then
-  bad "default cjxl lossy (varblocks+EPF) should be rejected"
+$PORT decode "$TMP/cjxl_default.jxl" "$TMP/cjxl_default_own.pfm" --linear >/dev/null 2>&1
+$DJXL "$TMP/cjxl_default.jxl" "$TMP/cjxl_default_djxl.pfm" --color_space=RGB_D65_SRG_Rel_Lin >/dev/null 2>&1
+if [ -f "$TMP/cjxl_default_own.pfm" ] && [ -f "$TMP/cjxl_default_djxl.pfm" ]; then
+  compare_pfm "$TMP/cjxl_default_own.pfm" "$TMP/cjxl_default_djxl.pfm" 5e-5     && ok "default cjxl lossy (varblocks+EPF) decodes == djxl"     || bad "default cjxl lossy (varblocks+EPF) decodes == djxl"
 else
-  ok "default cjxl lossy (varblocks+EPF) rejected (documented restriction)"
+  bad "default cjxl lossy (varblocks+EPF) decode"
 fi
 
 echo "----------------------------------------"

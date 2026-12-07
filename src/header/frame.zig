@@ -461,8 +461,40 @@ pub const FrameHeader = struct {
     pub fn read(self: *FrameHeader, m: *const ImageMetadata, br: *BitReader) !void {
         self.all_default = (br.readBits(1)) != 0;
         if (self.all_default) {
-            // Default frame: VarDCT kRegularFrame. Not usable for modular.
-            return error.UnsupportedVarDct;
+            // `visitor->SetDefault(this)`: every serialized field at its
+            // declared default (frame_header.cc VisitFields + the nested
+            // bundles' defaults) — the shape cjxl writes when everything
+            // matches the defaults (VarDCT regular frame, XYB, no flags,
+            // default gaborish + epf_iters 2 loop filter, 1 pass).
+            self.frame_type = .regular;
+            self.encoding = .var_dct;
+            self.flags = 0;
+            self.color_transform = if (m.xyb_encoded) .xyb else .none;
+            self.chroma_subsampling = .{};
+            self.upsampling = 1;
+            self.extra_channel_upsampling.clearRetainingCapacity();
+            self.group_size_shift = 1;
+            self.x_qm_scale = if (m.xyb_encoded) 3 else 2;
+            self.b_qm_scale = 2;
+            self.passes = .{};
+            self.dc_level = 0;
+            self.custom_size_or_origin = false;
+            self.frame_origin_x = 0;
+            self.frame_origin_y = 0;
+            self.frame_size_x = 0;
+            self.frame_size_y = 0;
+            self.blending_info = .{};
+            self.extra_channel_blending_info.clearRetainingCapacity();
+            self.animation_frame_duration = 0;
+            self.animation_frame_timecode = 0;
+            self.is_last = true;
+            self.save_as_reference = 0;
+            self.save_before_color_transform = false;
+            self.name = .{};
+            // LoopFilter all_default: gab on, epf_iters 2.
+            self.loop_filter = .{ .all_default = true, .gab = true, .epf_iters = 2, .nonserialized_is_modular = false };
+            self.extensions = 0;
+            return;
         }
         const frame_type_raw = U32Coder.read(frame_type_enc, br);
         if (frame_type_raw > 3) return error.InvalidFrameType;

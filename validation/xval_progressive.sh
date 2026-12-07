@@ -4,8 +4,9 @@
 # build on PATH).
 set -u
 mkdir -p /tmp/xval_prog
-cd /tmp/xval_prog
-PORT=/home/z/my-project/jxl-zig/zig-out/bin/jxltool
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+PORT="$ROOT/zig-out/bin/jxltool"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "PASS: $1"; }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }

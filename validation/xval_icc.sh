@@ -2,9 +2,11 @@
 # Cross-validation of the ICC round: port encode --icc / decode --dump-icc
 # against libjxl v0.12.0 (djxl PNG output preserves the ICC in iCCP).
 set -u
-cd /tmp/xval
-export PATH=/home/z/my-project/work/ref/libjxl-0.12.0/build/tools:$PATH
-PORT=./jxltool
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+XDIR=${XDIR:-/tmp/xval}
+mkdir -p "$XDIR"
+cd "$XDIR"
+PORT="$ROOT"/zig-out/bin/jxltool
 pass=0; fail=0
 ok()   { pass=$((pass+1)); }
 bad()  { fail=$((fail+1)); echo "FAIL: $1"; }

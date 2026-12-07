@@ -19,8 +19,8 @@
 set -u
 cd "$(dirname "$0")/.."
 JXLTOOL=${JXLTOOL:-zig-out/bin/jxltool}
-CJXL=${CJXL:-/tmp/libjxl-build/tools/cjxl}
-DJXL=${DJXL:-/tmp/libjxl-build/tools/djxl}
+CJXL=${CJXL:-cjxl}
+DJXL=${DJXL:-djxl}
 MK16=${MK16:-/tmp/patchgap/mk16}
 WORK=${WORK:-$(mktemp -d)}
 trap 'rm -rf "$WORK"' EXIT

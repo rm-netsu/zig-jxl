@@ -350,7 +350,7 @@ fn fastPow2f(x: f32) f32 {
 }
 
 /// libjxl `FastPowf` (max relative error ~3e-5).
-fn fastPowf(base: f32, exponent: f32) f32 {
+pub fn fastPowf(base: f32, exponent: f32) f32 {
     return fastPow2f(fastLog2f(base) * exponent);
 }
 
@@ -399,6 +399,490 @@ pub fn libshroomDct8QuantWeights() [3 * 64]f32 {
         }
     }
     return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// General VarDCT transforms (dec_transforms-inl.h): the scaled IDCT of
+// every block size (through the generic orthonormal basis —
+// mathematically the same transform as libjxl's factorized
+// ComputeScaledIDCT), the special IDENTITY / DCT2X2 / DCT4X4 / DCT4X8 /
+// DCT8X4 / AFV block arrangements, and LowestFrequenciesFromDC (the
+// DC -> LLF "ReinterpretingDCT" with the DCT resample scales).
+// ---------------------------------------------------------------------------
+
+const ac_strategy_mod = @import("ac_strategy.zig");
+pub const AcStrategyType = ac_strategy_mod.AcStrategyType;
+pub const AcStrategy = ac_strategy_mod.AcStrategy;
+
+/// Generic inverse basis row of a scaled N-point DCT.
+fn invBasisN(n: usize, u: usize, x: usize) f64 {
+    const ang = (@as(f64, @floatFromInt(x)) + 0.5) *
+        @as(f64, @floatFromInt(u)) * std.math.pi / @as(f64, @floatFromInt(n));
+    return alpha(u) * kSqrt2 * @cos(ang);
+}
+
+/// Generic forward basis row (`alpha(u) * sqrt(2)/N * cos`).
+fn fwdBasisN(n: usize, u: usize, x: usize) f64 {
+    const ang = (@as(f64, @floatFromInt(x)) + 0.5) *
+        @as(f64, @floatFromInt(u)) * std.math.pi / @as(f64, @floatFromInt(n));
+    return alpha(u) * kSqrt2 / @as(f64, @floatFromInt(n)) * @cos(ang);
+}
+
+/// The varblock coefficient-block orientation: with covered_x <=
+/// covered_y (W <= H) the block is transposed (`linear = u * H + v`, u =
+/// horizontal frequency in rows — exactly the 8x8 JPEG-transcode
+/// layout), otherwise non-transposed (`linear = v * W + u`).
+pub fn blockIsTransposed(w: usize, h: usize) bool {
+    return w <= h;
+}
+
+/// Generic scaled IDCT of a `W x H` transform. `coefs` is the block in
+/// the libjxl varblock layout (see `blockIsTransposed`); `out` receives
+/// `out[y * pstride + x]` for `y < h`, `x < w`. `scratch` must have at
+/// least `w * h` elements. For W == H == 8 this is bit-identical to
+/// `dct8Inverse`.
+pub fn scaledIdct(
+    coefs: []const f32,
+    w: usize,
+    h: usize,
+    out: []f32,
+    pstride: usize,
+    scratch: []f32,
+) void {
+    const t = scratch[0 .. w * h]; // t[x * h + v]
+    if (blockIsTransposed(w, h)) {
+        // linear = u * h + v.
+        for (0..w) |x| {
+            for (0..h) |v| {
+                var acc: f32 = 0;
+                for (0..w) |u| {
+                    const b: f32 = @floatCast(invBasisN(w, u, x));
+                    acc += b * coefs[u * h + v];
+                }
+                t[x * h + v] = acc;
+            }
+        }
+    } else {
+        // linear = v * w + u.
+        for (0..w) |x| {
+            for (0..h) |v| {
+                var acc: f32 = 0;
+                for (0..w) |u| {
+                    const b: f32 = @floatCast(invBasisN(w, u, x));
+                    acc += b * coefs[v * w + u];
+                }
+                t[x * h + v] = acc;
+            }
+        }
+    }
+    for (0..h) |y| {
+        for (0..w) |x| {
+            var acc: f32 = 0;
+            for (0..h) |v| {
+                const b: f32 = @floatCast(invBasisN(h, v, y));
+                acc += b * t[x * h + v];
+            }
+            out[y * pstride + x] = acc;
+        }
+    }
+}
+
+/// Generic scaled forward DCT of a `W x H` grid: `in[y * in_stride + x]`
+/// (h rows of w) produces `out[v * w + u]` (the canonical row-major
+/// layout). Used by the DC -> LLF ReinterpretingDCT. `t` is scratch
+/// space with at least `w * h` elements (a [1024]f32 suffices for the
+/// 32x32-block DC grids the LLF path uses).
+pub fn scaledDctForward(
+    in: []const f32,
+    in_stride: usize,
+    w: usize,
+    h: usize,
+    out: []f32,
+    t: []f32,
+) void {
+    // t[v * w + x]
+    for (0..h) |v| {
+        for (0..w) |x| {
+            var acc: f32 = 0;
+            for (0..h) |y| {
+                const b: f32 = @floatCast(fwdBasisN(h, v, y));
+                acc += b * in[y * in_stride + x];
+            }
+            t[v * w + x] = acc;
+        }
+    }
+    for (0..h) |v| {
+        for (0..w) |u| {
+            var acc: f32 = 0;
+            for (0..w) |x| {
+                const b: f32 = @floatCast(fwdBasisN(w, u, x));
+                acc += b * t[v * w + x];
+            }
+            out[v * w + u] = acc;
+        }
+    }
+}
+
+/// `IDCT2TopBlock<S>` (dec_transforms-inl.h), in place on an 8x8 block.
+fn idct2TopBlock(comptime S: usize, block: *[64]f32) void {
+    var temp: [64]f32 = undefined;
+    const num_2x2 = S / 2;
+    for (0..num_2x2) |y| {
+        for (0..num_2x2) |x| {
+            const c00 = block[y * 8 + x];
+            const c01 = block[y * 8 + num_2x2 + x];
+            const c10 = block[(y + num_2x2) * 8 + x];
+            const c11 = block[(y + num_2x2) * 8 + num_2x2 + x];
+            const r00 = c00 + c01 + c10 + c11;
+            const r01 = c00 + c01 - c10 - c11;
+            const r10 = c00 - c01 + c10 - c11;
+            const r11 = c00 - c01 - c10 + c11;
+            temp[y * 2 * 8 + x * 2] = r00;
+            temp[y * 2 * 8 + x * 2 + 1] = r01;
+            temp[(y * 2 + 1) * 8 + x * 2] = r10;
+            temp[(y * 2 + 1) * 8 + x * 2 + 1] = r11;
+        }
+    }
+    for (0..S) |y| {
+        for (0..S) |x| {
+            block[y * 8 + x] = temp[y * 8 + x];
+        }
+    }
+}
+
+/// The AFV 4x4 basis (`k4x4AFVBasis`): `basis[j][i]` is the contribution
+/// of coefficient j to pixel i.
+const k4x4AfvBasis = [16][16]f32{
+    .{ 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25 },
+    .{ 0.876902929799142, 0.2206518106944235, -0.10140050393753763, -0.1014005039375375, 0.2206518106944236, -0.10140050393753777, -0.10140050393753772, -0.10140050393753763, -0.10140050393753758, -0.10140050393753769, -0.1014005039375375, -0.10140050393753768, -0.10140050393753768, -0.10140050393753759, -0.10140050393753763, -0.10140050393753741 },
+    .{ 0.0, 0.0, 0.40670075830260755, 0.44444816619734445, 0.0, 0.0, 0.19574399372042936, 0.2929100136981264, -0.40670075830260716, -0.19574399372042872, 0.0, 0.11379074460448091, -0.44444816619734384, -0.29291001369812636, -0.1137907446044814, 0.0 },
+    .{ 0.0, 0.0, -0.21255748058288748, 0.3085497062849767, 0.0, 0.4706702258572536, -0.1621205195722993, 0.0, -0.21255748058287047, -0.16212051957228327, -0.47067022585725277, -0.1464291867126764, 0.3085497062849487, 0.0, -0.14642918671266536, 0.4251149611657548 },
+    .{ 0.0, -0.7071067811865474, 0.0, 0.0, 0.7071067811865476, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+    .{ -0.4105377591765233, 0.6235485373547691, -0.06435071657946274, -0.06435071657946266, 0.6235485373547694, -0.06435071657946284, -0.0643507165794628, -0.06435071657946274, -0.06435071657946272, -0.06435071657946279, -0.06435071657946266, -0.06435071657946277, -0.06435071657946277, -0.06435071657946273, -0.06435071657946274, -0.0643507165794626 },
+    .{ 0.0, 0.0, -0.4517556589999482, 0.15854503551840063, 0.0, -0.04038515160822202, 0.0074182263792423875, 0.39351034269210167, -0.45175565899994635, 0.007418226379244351, 0.1107416575309343, 0.08298163094882051, 0.15854503551839705, 0.3935103426921022, 0.0829816309488214, -0.45175565899994796 },
+    .{ 0.0, 0.0, -0.304684750724869, 0.5112616136591823, 0.0, 0.0, -0.290480129728998, -0.06578701549142804, 0.304684750724884, 0.2904801297290076, 0.0, -0.23889773523344604, -0.5112616136592012, 0.06578701549142545, 0.23889773523345467, 0.0 },
+    .{ 0.0, 0.0, 0.3017929516615495, 0.25792362796341184, 0.0, 0.16272340142866204, 0.09520022653475037, 0.0, 0.3017929516615503, 0.09520022653475055, -0.16272340142866173, -0.35312385449816297, 0.25792362796341295, 0.0, -0.3531238544981624, -0.6035859033230976 },
+    .{ 0.0, 0.0, 0.40824829046386274, 0.0, 0.0, 0.0, 0.0, -0.4082482904638628, -0.4082482904638635, 0.0, 0.0, -0.40824829046386296, 0.0, 0.4082482904638634, 0.408248290463863, 0.0 },
+    .{ 0.0, 0.0, 0.1747866975480809, 0.0812611176717539, 0.0, 0.0, -0.3675398009862027, -0.307882213957909, -0.17478669754808135, 0.3675398009862011, 0.0, 0.4826689115059883, -0.08126111767175039, 0.30788221395790305, -0.48266891150598584, 0.0 },
+    .{ 0.0, 0.0, -0.21105601049335784, 0.18567180916109802, 0.0, 0.0, 0.49215859013738733, -0.38525013709251915, 0.21105601049335806, -0.49215859013738905, 0.0, 0.17419412659916217, -0.18567180916109904, 0.3852501370925211, -0.1741941265991621, 0.0 },
+    .{ 0.0, 0.0, -0.14266084808807264, -0.3416446842253372, 0.0, 0.7367497537172237, 0.24627107722075148, -0.08574019035519306, -0.14266084808807344, 0.24627107722075137, 0.14883399227113567, -0.04768680350229251, -0.3416446842253373, -0.08574019035519267, -0.047686803502292804, -0.14266084808807242 },
+    .{ 0.0, 0.0, -0.13813540350758585, 0.3302282550303788, 0.0, 0.08755115000587084, -0.07946706605909573, -0.4613374887461511, -0.13813540350758294, -0.07946706605910261, 0.49724647109535086, 0.12538059448563663, 0.3302282550303805, -0.4613374887461554, 0.12538059448564315, -0.13813540350758452 },
+    .{ 0.0, 0.0, -0.17437602599651067, 0.0702790691196284, 0.0, -0.2921026642334881, 0.3623817333531167, 0.0, -0.1743760259965108, 0.36238173335311646, 0.29210266423348785, -0.4326608024727445, 0.07027906911962818, 0.0, -0.4326608024727457, 0.34875205199302267 },
+    .{ 0.0, 0.0, 0.11354987314994337, -0.07417504595810355, 0.0, 0.19402893032594343, -0.435190496523228, 0.21918684838857466, 0.11354987314994257, -0.4351904965232251, 0.5550443808910661, -0.25468277124066463, -0.07417504595810233, 0.2191868483885728, -0.25468277124066413, 0.1135498731499429 },
+};
+
+/// `AFVIDCT4x4`: `pixels[i] = sum_j basis[j][i] * coeffs[j]`.
+fn afvIdct4x4(coeffs: *const [16]f32, pixels: *[16]f32) void {
+    for (0..16) |i| {
+        var acc: f32 = 0;
+        for (0..16) |j| {
+            acc += coeffs[j] * k4x4AfvBasis[j][i];
+        }
+        pixels[i] = acc;
+    }
+}
+
+/// `AFVTransformToPixels<afv_kind>` (dec_transforms-inl.h). `coefs` is
+/// the 8x8 block in the transposed layout.
+fn afvTransformToPixels(
+    comptime afv_kind: usize,
+    coefs: *const [64]f32,
+    pixels: []f32,
+    pstride: usize,
+    scratch: []f32,
+) void {
+    const afv_x = afv_kind & 1;
+    const afv_y = afv_kind / 2;
+    var dcs: [3]f32 = undefined;
+    const block00 = coefs[0];
+    const block01 = coefs[1];
+    const block10 = coefs[8];
+    dcs[0] = (block00 + block10 + block01) * 4.0;
+    dcs[1] = (block00 + block10 - block01);
+    dcs[2] = block00 - block10;
+    // IAFV: (even, even) positions.
+    var coeff: [16]f32 = undefined;
+    coeff[0] = dcs[0];
+    for (0..4) |iy| {
+        for (0..4) |ix| {
+            if (ix == 0 and iy == 0) continue;
+            coeff[iy * 4 + ix] = coefs[iy * 2 * 8 + ix * 2];
+        }
+    }
+    var block: [32]f32 = @splat(0);
+    {
+        var pixels4: [16]f32 = undefined;
+        afvIdct4x4(&coeff, &pixels4);
+        for (0..4) |iy| {
+            for (0..4) |ix| {
+                block[(if (afv_y == 1) 3 - iy else iy) * 4 +
+                    (if (afv_x == 1) 3 - ix else ix)] = pixels4[iy * 4 + ix];
+            }
+        }
+        for (0..4) |iy| {
+            for (0..4) |ix| {
+                pixels[(iy + afv_y * 4) * pstride + afv_x * 4 + ix] =
+                    block[iy * 4 + ix];
+            }
+        }
+    }
+    // IDCT4x4 in (odd, even) positions: the x offset is
+    // `(afv_x == 1 ? 0 : 4)` — the sub-block sits in the *other* half of
+    // the even columns than the AFV corner.
+    block[0] = dcs[1];
+    for (0..4) |iy| {
+        for (0..4) |ix| {
+            if (ix == 0 and iy == 0) continue;
+            block[iy * 4 + ix] = coefs[iy * 2 * 8 + ix * 2 + 1];
+        }
+    }
+    scaledIdct(
+        &block,
+        4,
+        4,
+        pixels[afv_y * 4 * pstride + (if (afv_x == 1) 0 else 4) ..],
+        pstride,
+        scratch,
+    );
+    // IDCT4x8.
+    block[0] = dcs[2];
+    for (0..4) |iy| {
+        for (0..8) |ix| {
+            if (ix == 0 and iy == 0) continue;
+            block[iy * 8 + ix] = coefs[(1 + iy * 2) * 8 + ix];
+        }
+    }
+    scaledIdct(
+        &block,
+        8,
+        4,
+        pixels[(if (afv_y == 1) 0 else 4) * pstride ..],
+        pstride,
+        scratch,
+    );
+}
+
+/// `TransformToPixels` (dec_transforms-inl.h): dispatch over the
+/// strategies. `coefs` is the varblock coefficient block in the libjxl
+/// layout; pixels are written to `out[y * pstride + x]` for the covered
+/// rectangle. `scratch` (>= w*h) and `out` (>= w*h) are caller-provided.
+pub fn transformToPixels(
+    strategy: AcStrategyType,
+    coefs: []const f32,
+    out: []f32,
+    pstride: usize,
+    scratch: []f32,
+) void {
+    const acs = AcStrategy.fromRawStrategy(@intFromEnum(strategy));
+    const covx = acs.coveredBlocksX();
+    const covy = acs.coveredBlocksY();
+    const w = covx * 8;
+    const h = covy * 8;
+    switch (strategy) {
+        .identity => {
+            // IDENTITY (dec_transforms-inl.h): a 2x2 arrangement of
+            // 4x4 sub-predictions with a shared DC.
+            var dcs: [4]f32 = undefined;
+            const block00 = coefs[0];
+            const block01 = coefs[1];
+            const block10 = coefs[8];
+            const block11 = coefs[9];
+            dcs[0] = block00 + block01 + block10 + block11;
+            dcs[1] = block00 + block01 - block10 - block11;
+            dcs[2] = block00 - block01 + block10 - block11;
+            dcs[3] = block00 - block01 - block10 + block11;
+            for (0..2) |y| {
+                for (0..2) |x| {
+                    const block_dc = dcs[y * 2 + x];
+                    var residual_sum: f32 = 0;
+                    for (0..4) |iy| {
+                        for (0..4) |ix| {
+                            if (ix == 0 and iy == 0) continue;
+                            residual_sum += coefs[(y + iy * 2) * 8 + x + ix * 2];
+                        }
+                    }
+                    out[(4 * y + 1) * pstride + 4 * x + 1] =
+                        block_dc - residual_sum * (1.0 / 16.0);
+                    for (0..4) |iy| {
+                        for (0..4) |ix| {
+                            if (ix == 1 and iy == 1) continue;
+                            out[(y * 4 + iy) * pstride + x * 4 + ix] =
+                                coefs[(y + iy * 2) * 8 + x + ix * 2] +
+                                out[(4 * y + 1) * pstride + 4 * x + 1];
+                        }
+                    }
+                    out[y * 4 * pstride + x * 4] =
+                        coefs[(y + 2) * 8 + x + 2] +
+                        out[(4 * y + 1) * pstride + 4 * x + 1];
+                }
+            }
+        },
+        .dct2x2 => {
+            var block: [64]f32 = undefined;
+            @memcpy(&block, coefs[0..64]);
+            idct2TopBlock(2, &block);
+            idct2TopBlock(4, &block);
+            idct2TopBlock(8, &block);
+            for (0..8) |y| {
+                for (0..8) |x| {
+                    out[y * pstride + x] = block[y * 8 + x];
+                }
+            }
+        },
+        .dct4x4 => {
+            var dcs: [4]f32 = undefined;
+            const block00 = coefs[0];
+            const block01 = coefs[1];
+            const block10 = coefs[8];
+            const block11 = coefs[9];
+            dcs[0] = block00 + block01 + block10 + block11;
+            dcs[1] = block00 + block01 - block10 - block11;
+            dcs[2] = block00 - block01 + block10 - block11;
+            dcs[3] = block00 - block01 - block10 + block11;
+            for (0..2) |y| {
+                for (0..2) |x| {
+                    var block: [16]f32 = undefined;
+                    block[0] = dcs[y * 2 + x];
+                    for (0..4) |iy| {
+                        for (0..4) |ix| {
+                            if (ix == 0 and iy == 0) continue;
+                            block[iy * 4 + ix] =
+                                coefs[(y + iy * 2) * 8 + x + ix * 2];
+                        }
+                    }
+                    scaledIdct(
+                        &block,
+                        4,
+                        4,
+                        out[y * 4 * pstride + x * 4 ..],
+                        pstride,
+                        scratch,
+                    );
+                }
+            }
+        },
+        .dct8x4 => {
+            var dcs: [2]f32 = undefined;
+            const block0 = coefs[0];
+            const block1 = coefs[8];
+            dcs[0] = block0 + block1;
+            dcs[1] = block0 - block1;
+            for (0..2) |x| {
+                var block: [32]f32 = undefined;
+                block[0] = dcs[x];
+                for (0..4) |iy| {
+                    for (0..8) |ix| {
+                        if (ix == 0 and iy == 0) continue;
+                        block[iy * 8 + ix] = coefs[(x + iy * 2) * 8 + ix];
+                    }
+                }
+                scaledIdct(&block, 4, 8, out[x * 4 ..], pstride, scratch);
+            }
+        },
+        .dct4x8 => {
+            var dcs: [2]f32 = undefined;
+            const block0 = coefs[0];
+            const block1 = coefs[8];
+            dcs[0] = block0 + block1;
+            dcs[1] = block0 - block1;
+            for (0..2) |y| {
+                var block: [32]f32 = undefined;
+                block[0] = dcs[y];
+                for (0..4) |iy| {
+                    for (0..8) |ix| {
+                        if (ix == 0 and iy == 0) continue;
+                        block[iy * 8 + ix] = coefs[(y + iy * 2) * 8 + ix];
+                    }
+                }
+                scaledIdct(
+                    &block,
+                    8,
+                    4,
+                    out[y * 4 * pstride ..],
+                    pstride,
+                    scratch,
+                );
+            }
+        },
+        .afv0 => afvTransformToPixels(0, coefs[0..64], out, pstride, scratch),
+        .afv1 => afvTransformToPixels(1, coefs[0..64], out, pstride, scratch),
+        .afv2 => afvTransformToPixels(2, coefs[0..64], out, pstride, scratch),
+        .afv3 => afvTransformToPixels(3, coefs[0..64], out, pstride, scratch),
+        // Plain scaled IDCTs (the generic path also covers DCT-8, where
+        // it is bit-identical to dct8Inverse).
+        .dct, .dct16x16, .dct32x32, .dct16x8, .dct8x16, .dct32x8, .dct8x32, .dct32x16, .dct16x32, .dct64x64, .dct64x32, .dct32x64, .dct128x128, .dct128x64, .dct64x128, .dct256x256, .dct256x128, .dct128x256 => {
+            scaledIdct(coefs, w, h, out, pstride, scratch);
+        },
+    }
+}
+
+/// The inverse DCT resample scales (`DCTResampleScales<N, 8N>`):
+/// `kInvResampleScales[log2(covered)][k]` scales the LLF value at
+/// frequency position k along an axis of `8*covered` pixels.
+const kInvResampleScales = [_][]const f32{
+    &[_]f32{1.000000000000000000}, // covered 1 (8 px)
+    &[_]f32{ 1.000000000000000000, 1.108937353592731823 }, // covered 2 (16 px)
+    &[_]f32{ 1.000000000000000000, 1.025760096781116015, 1.108937353592731823, 1.270559368765487251 }, // covered 4 (32 px)
+    &[_]f32{ 1.0000000000000000, 1.0063534990068217, 1.0257600967811158, 1.0593017296817173, 1.1089373535927318, 1.1777765381970435, 1.2705593687654873, 1.3944898413647777 }, // covered 8 (64 px)
+    &[_]f32{ 1.0, 1.0015830492062623, 1.0063534990068217, 1.0143759095928793, 1.0257600967811158, 1.0406645869480142, 1.0593017296817173, 1.0819447744633812, 1.1089373535927318, 1.1407059950032632, 1.1777765381970435, 1.2207956782315876, 1.2705593687654873, 1.3280505578213306, 1.3944898413647777, 1.4714043176061107 }, // covered 16 (128 px)
+    &[_]f32{ 1.0, 1.0003954307206069, 1.0015830492062623, 1.0035668445360069, 1.0063534990068217, 1.009952439375063, 1.0143759095928793, 1.0196390660647288, 1.0257600967811158, 1.0327603660498115, 1.0406645869480142, 1.049501024072585, 1.0593017296817173, 1.0701028169146336, 1.0819447744633812, 1.0948728278734026, 1.1089373535927318, 1.124194353004584, 1.1407059950032632, 1.158541237256391, 1.1777765381970435, 1.1984966740820495, 1.2207956782315876, 1.244777922949508, 1.2705593687654873, 1.2982690107339132, 1.3280505578213306, 1.3600643892400104, 1.3944898413647777, 1.4315278911623237, 1.4714043176061107, 1.5143734423314616 }, // covered 32 (256 px)
+};
+
+/// `LowestFrequenciesFromDC` (dec_transforms-inl.h): fills the LLF of
+/// the varblock coefficient block from the covered grid of DC values.
+/// `dc` points at the DC of the covered block area with `dc_stride` (in
+/// blocks); the block's LLF positions (`u < covx`, `v < covy` in the
+/// block layout) receive the resample-scaled forward DCT of the DC grid.
+pub fn lowestFrequenciesFromDC(
+    strategy: AcStrategyType,
+    dc: []const f32,
+    dc_stride: usize,
+    llf: []f32,
+) void {
+    switch (strategy) {
+        .dct,
+        .identity,
+        .dct2x2,
+        .dct4x4,
+        .dct4x8,
+        .dct8x4,
+        .afv0,
+        .afv1,
+        .afv2,
+        .afv3,
+        => {
+            llf[0] = dc[0];
+        },
+        else => {
+            const acs = AcStrategy.fromRawStrategy(@intFromEnum(strategy));
+            const covx = acs.coveredBlocksX();
+            const covy = acs.coveredBlocksY();
+            const stride = 8 * @max(covx, covy);
+            // Small scaled DCT of the DC grid.
+            var f: [1024]f32 = undefined;
+            var t: [1024]f32 = undefined;
+            scaledDctForward(dc, dc_stride, covx, covy, &f, &t);
+            const scale_u = kInvResampleScales[std.math.log2_int(usize, covx)];
+            const scale_v = kInvResampleScales[std.math.log2_int(usize, covy)];
+            for (0..covy) |v| {
+                for (0..covx) |u| {
+                    const val = f[v * covx + u] * scale_v[v] * scale_u[u];
+                    if (blockIsTransposed(covx * 8, covy * 8)) {
+                        llf[u * stride + v] = val;
+                    } else {
+                        llf[v * stride + u] = val;
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// The pixel size of a strategy (width, height).
+pub fn strategyPixelSize(strategy: AcStrategyType) struct { w: usize, h: usize } {
+    const acs = AcStrategy.fromRawStrategy(@intFromEnum(strategy));
+    return .{ .w = acs.coveredBlocksX() * 8, .h = acs.coveredBlocksY() * 8 };
 }
 
 // ---------------------------------------------------------------------------
@@ -572,4 +1056,126 @@ test "libshroom table: positive, DC heaviest, chroma coarser" {
     try std.testing.expectApproxEqAbs(@as(f32, 512.0), w[128], 1e-3);
     // Highest frequency is coarser than DC.
     try std.testing.expect(w[63] < w[0]);
+}
+
+test "scaledDctForward/scaledIdct roundtrip for every block size" {
+    const sizes = [_][2]usize{
+        .{ 8, 8 },   .{ 16, 16 }, .{ 32, 32 }, .{ 8, 16 },  .{ 16, 8 },
+        .{ 8, 32 },  .{ 32, 8 },  .{ 16, 32 }, .{ 32, 16 }, .{ 4, 8 },
+        .{ 8, 4 },   .{ 4, 4 },   .{ 64, 64 }, .{ 64, 32 }, .{ 32, 64 },
+        .{ 128, 64 }, .{ 64, 128 },
+    };
+    for (sizes) |s| {
+        const w = s[0];
+        const h = s[1];
+        var prng = std.Random.DefaultPrng.init(11);
+        const rnd = prng.random();
+        var pixels: [128 * 128]f32 = undefined;
+        var coefs: [128 * 128]f32 = undefined;
+        var recon: [128 * 128]f32 = undefined;
+        var scratch: [128 * 128]f32 = undefined;
+        for (0..h) |y| {
+            for (0..w) |x| pixels[y * w + x] = rnd.float(f32) * 4 - 2;
+        }
+        var f: [128 * 128]f32 = undefined;
+        var t: [128 * 128]f32 = undefined;
+        scaledDctForward(&pixels, w, w, h, &f, &t);
+        if (blockIsTransposed(w, h)) {
+            // W <= H: coefficient layout is u * H + v.
+            for (0..h) |v| {
+                for (0..w) |u| coefs[u * h + v] = f[v * w + u];
+            }
+        } else {
+            // W > H: coefficient layout is v * W + u (row-major).
+            for (0..h) |v| {
+                for (0..w) |u| coefs[v * w + u] = f[v * w + u];
+            }
+        }
+        scaledIdct(&coefs, w, h, &recon, w, &scratch);
+        var maxerr: f32 = 0;
+        for (0..w * h) |i| maxerr = @max(maxerr, @abs(pixels[i] - recon[i]));
+        try std.testing.expect(maxerr < 1e-3);
+    }
+}
+
+test "dct8Inverse is the 8x8 special case of scaledIdct" {
+    var prng = std.Random.DefaultPrng.init(29);
+    const rnd = prng.random();
+    var coefs: [64]f32 = undefined;
+    for (&coefs) |*v| v.* = rnd.float(f32) * 2 - 1;
+    var out1: [64]f32 = undefined;
+    var out2: [64]f32 = undefined;
+    var scratch: [64]f32 = undefined;
+    dct8Inverse(&coefs, &out1);
+    scaledIdct(&coefs, 8, 8, &out2, 8, &scratch);
+    for (0..64) |i| {
+        try std.testing.expectApproxEqAbs(out1[i], out2[i], 1e-4);
+    }
+}
+
+test "transformToPixels of every plain DCT size roundtrips" {
+    const cases = [_]AcStrategyType{
+        .dct, .dct16x16, .dct16x8, .dct8x16, .dct32x32, .dct32x8,
+        .dct8x32, .dct32x16, .dct16x32, .dct64x64, .dct64x32, .dct32x64,
+        .dct128x128, .dct128x64, .dct64x128,
+    };
+    for (cases) |st| {
+        const acs = AcStrategy.fromRawStrategy(@intFromEnum(st));
+        const w = acs.coveredBlocksX() * 8;
+        const h = acs.coveredBlocksY() * 8;
+        var prng = std.Random.DefaultPrng.init(7);
+        const rnd = prng.random();
+        var pixels: [128 * 128]f32 = undefined;
+        for (0..h) |y| {
+            for (0..w) |x| pixels[y * w + x] = rnd.float(f32) * 4 - 2;
+        }
+        var f: [128 * 128]f32 = undefined;
+        var t: [128 * 128]f32 = undefined;
+        scaledDctForward(&pixels, w, w, h, &f, &t);
+        var coefs: [128 * 128]f32 = @splat(0);
+        // LLF positions first (the covered DC grid), then the rest.
+        var cy = acs.coveredBlocksY();
+        var cx = acs.coveredBlocksX();
+        if (cy > cx) std.mem.swap(usize, &cy, &cx); // cy = min, cx = max
+        const transposed = blockIsTransposed(w, h);
+        // DC grid -> LLF: the dc of covered block (ix, iy) is the block
+        // mean; the forward DCT of the block means gives the LLF.
+        for (0..h) |v| {
+            for (0..w) |u| {
+                const lin: usize = if (transposed) u * h + v else v * w + u;
+                coefs[lin] = f[v * w + u];
+            }
+        }
+        var out: [128 * 128]f32 = undefined;
+        var scratch: [128 * 128]f32 = undefined;
+        transformToPixels(st, &coefs, &out, w, &scratch);
+        var maxerr: f32 = 0;
+        for (0..w * h) |i| maxerr = @max(maxerr, @abs(pixels[i] - out[i]));
+        try std.testing.expect(maxerr < 1e-3);
+    }
+}
+
+test "lowestFrequenciesFromDC fills the LLF with the DC mean" {
+    // Single-block strategies: LLF = the DC itself.
+    {
+        var llf: [64]f32 = @splat(0);
+        const dc = [_]f32{ 3.5 };
+        lowestFrequenciesFromDC(.dct, &dc, 1, &llf);
+        try std.testing.expectApproxEqAbs(@as(f32, 3.5), llf[0], 1e-6);
+    }
+    // 16x16: the LLF is the 2x2 forward DCT of the 2x2 DC grid,
+    // resample-scaled; a constant DC grid yields the mean in LLF[0] and
+    // (near) zero elsewhere.
+    {
+        var llf: [256]f32 = @splat(0);
+        const dc = [4]f32{ 4.0, 8.0, 12.0, 16.0 };
+        lowestFrequenciesFromDC(.dct16x16, &dc, 2, &llf);
+        // Constant-grid special case first: DC-mean at [0].
+        var llf2: [256]f32 = @splat(0);
+        const dc2 = [4]f32{ 5.0, 5.0, 5.0, 5.0 };
+        lowestFrequenciesFromDC(.dct16x16, &dc2, 2, &llf2);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), llf2[0], 1e-4);
+        // Non-constant: LLF[0] is the mean of the four DCs.
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), llf[0], 1e-4);
+    }
 }

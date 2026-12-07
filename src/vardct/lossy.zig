@@ -55,12 +55,22 @@ fn ceilLog2Nonzero(v: usize) usize {
 const block_context = @import("block_context.zig");
 const coeff_order_mod = @import("coeff_order.zig");
 const ac_coefficient = @import("ac_coefficient.zig");
+const ac_strategy_mod = @import("ac_strategy.zig");
 const quant_mod = @import("quant.zig");
 const transform_lossy = @import("transform_lossy.zig");
 const opsin_mod = @import("opsin.zig");
 const epf_mod = @import("epf.zig");
 const noise_mod = @import("noise.zig");
 const nlee = @import("../base/nlee.zig");
+
+const AcStrategy = ac_strategy_mod.AcStrategy;
+const AcStrategyType = ac_strategy_mod.AcStrategyType;
+const AcStrategyImage = ac_strategy_mod.AcStrategyImage;
+const kStrategyOrder = ac_strategy_mod.kStrategyOrder;
+const coeffOrderOffset = ac_strategy_mod.coeffOrderOffset;
+
+/// kGroupDimInBlocks (32): varblocks may not cross AC group borders.
+const kGroupDimInBlocks: usize = 32;
 
 const Allocator = std.mem.Allocator;
 const BitReader = bit_io.BitReader;
@@ -1532,38 +1542,47 @@ pub fn decodeLossyFrame(
     var cfl = CflState{};
     var ddc = quant_mod.DequantDC{};
     var quantizer: ?Quantizer = null;
-    var tables = DequantTables{};
+    var dm = quant_mod.DequantMatrices.init(allocator);
+    defer dm.deinit();
     var pd = patches_mod.PatchDictionary.init(allocator);
     defer pd.deinit();
 
     var dc: [3][]f32 = .{ &.{}, &.{}, &.{} }; // dequantized DC planes
     var dc_ok = false;
-    errdefer if (dc_ok) for (&dc) |p| allocator.free(p);
     defer if (dc_ok) for (&dc) |p| allocator.free(p);
     var quant_dc_buckets: []u8 = &.{};
     var qf_field: []i32 = &.{};
     var qf_ok = false;
     var qdc_ok = false;
-    errdefer if (qdc_ok) allocator.free(quant_dc_buckets);
-    errdefer if (qf_ok) allocator.free(qf_field);
+    // (A single `defer` handles both paths; the previous errdefer+defer
+    // pair double-freed on the error path, crashing the decoder on any
+    // post-allocation rejection.)
     defer if (qdc_ok) allocator.free(quant_dc_buckets);
     defer if (qf_ok) allocator.free(qf_field);
-    var orders: [3][64]u32 = .{
-        coeff_order_mod.naturalOrder8x8(),
-        coeff_order_mod.naturalOrder8x8(),
-        coeff_order_mod.naturalOrder8x8(),
-    };
     var ac_code = dec_ans.ANSCode{};
     defer ac_code.deinit(allocator);
     var ac_context_map: std.ArrayList(u8) = .empty;
     defer ac_context_map.deinit(allocator);
     var noise_params = noise_mod.NoiseParams{};
+    var ac_num_histograms: usize = 1;
     var epf_sharp: []u8 = &.{};
     var sharp_ok = false;
     defer if (sharp_ok) allocator.free(epf_sharp);
     var sigma: []f32 = &.{};
     var sigma_ok = false;
     defer if (sigma_ok) allocator.free(sigma);
+    // The AC strategy image (per 8x8 block) and the used-strategy mask.
+    var acs_img = try AcStrategyImage.create(
+        allocator,
+        fd.xsize_blocks,
+        fd.ysize_blocks,
+    );
+    defer acs_img.deinit();
+    var used_acs: u32 = 0;
+    // The flat coefficient-order array (all 13 buckets).
+    var orders: []u32 = &.{};
+    var orders_ok = false;
+    defer if (orders_ok) allocator.free(orders);
 
     // --- DC global ---
     {
@@ -1598,48 +1617,52 @@ pub fn decodeLossyFrame(
         );
         try block_ctx_map.read(sec);
         try cfl.readDC(sec);
-        // Modular global info.
+        // Modular global info. A frame without a global tree
+        // (`has_tree == 0`, e.g. cjxl's default `-d 1` on multi-group
+        // images) carries its MA trees per stream: every GroupHeader then
+        // reads `use_global_tree == 0` and an inline tree.
         const has_tree = sec.readBits(1) != 0;
-        if (!has_tree) return error.UnsupportedVarDct;
-        const tree_size_limit = @min(
-            @as(usize, 1) << 22,
-            1024 + fd.xsize * fd.ysize * 3 / 16,
-        );
-        var tree_code = dec_ans.ANSCode{};
-        defer tree_code.deinit(allocator);
-        var tree_ctx_map: std.ArrayList(u8) = .empty;
-        defer tree_ctx_map.deinit(allocator);
-        try dec_ans.decodeHistograms(
-            allocator,
-            sec,
-            ma.kNumTreeContexts,
-            &tree_code,
-            &tree_ctx_map,
-            false,
-        );
-        var tree_reader = try stream.AnsMaReader.create(
-            allocator,
-            &tree_code,
-            tree_ctx_map.items,
-            0,
-            sec,
-        );
-        defer tree_reader.ans.deinit();
-        try ma.decodeTree(
-            sec,
-            &tree_reader,
-            &st_global.tree,
-            allocator,
-            tree_size_limit,
-        );
-        try dec_ans.decodeHistograms(
-            allocator,
-            sec,
-            st_global.numContexts(),
-            &st_global.code,
-            &st_global.context_map,
-            false,
-        );
+        if (has_tree) {
+            const tree_size_limit = @min(
+                @as(usize, 1) << 22,
+                1024 + fd.xsize * fd.ysize * 3 / 16,
+            );
+            var tree_code = dec_ans.ANSCode{};
+            defer tree_code.deinit(allocator);
+            var tree_ctx_map: std.ArrayList(u8) = .empty;
+            defer tree_ctx_map.deinit(allocator);
+            try dec_ans.decodeHistograms(
+                allocator,
+                sec,
+                ma.kNumTreeContexts,
+                &tree_code,
+                &tree_ctx_map,
+                false,
+            );
+            var tree_reader = try stream.AnsMaReader.create(
+                allocator,
+                &tree_code,
+                tree_ctx_map.items,
+                0,
+                sec,
+            );
+            defer tree_reader.ans.deinit();
+            try ma.decodeTree(
+                sec,
+                &tree_reader,
+                &st_global.tree,
+                allocator,
+                tree_size_limit,
+            );
+            try dec_ans.decodeHistograms(
+                allocator,
+                sec,
+                st_global.numContexts(),
+                &st_global.code,
+                &st_global.context_map,
+                false,
+            );
+        }
     }
 
     const q = quantizer.?;
@@ -1709,8 +1732,15 @@ pub fn decodeLossyFrame(
         }
         const r = fd.dcGroupRect(g);
 
+        // DC extra precision (DecodeVarDCTDC): the DC ints carry
+        // `extra_precision` fractional bits; DequantDC scales the step by
+        // 1/(1 << extra_precision). Adaptive DC smoothing keeps the
+        // unscaled MulDC factors (dec_frame.cc passes MulDC directly).
         const extra_precision = sec.readBits(2);
-        if (extra_precision != 0) return error.UnsupportedFrameFeatures;
+        const dc_mul: f32 = 1.0 / @as(
+            f32,
+            @floatFromInt(@as(u32, 1) << @intCast(extra_precision)),
+        );
         // VarDCTDC stream.
         {
             var img = Image.create(allocator);
@@ -1745,20 +1775,56 @@ pub fn decodeLossyFrame(
                     const qy: f32 = @floatFromInt(img.channels.items[0].row(y)[x]);
                     const qx: f32 = @floatFromInt(img.channels.items[1].row(y)[x]);
                     const qb: f32 = @floatFromInt(img.channels.items[2].row(y)[x]);
-                    const dy = qy * dc_factors[1];
+                    const dy = qy * (dc_factors[1] * dc_mul);
                     dc[1][gy * fd.xsize_blocks + gx] = dy;
                     dc[0][gy * fd.xsize_blocks + gx] = @mulAdd(
                         f32,
                         dy,
                         cfl_dc_factors[0],
-                        qx * dc_factors[0],
+                        qx * (dc_factors[0] * dc_mul),
                     );
                     dc[2][gy * fd.xsize_blocks + gx] = @mulAdd(
                         f32,
                         dy,
                         cfl_dc_factors[2],
-                        qb * dc_factors[2],
+                        qb * (dc_factors[2] * dc_mul),
                     );
+                }
+            }
+            // DC buckets (DequantDC's threshold scan) from the raw
+            // quantized DC ints — before the CfL reconstruction, exactly
+            // like libjxl (the float round-trip would be wrong when the
+            // CfL DC base correlations are nonzero).
+            if (block_ctx_map.num_dc_ctxs > 1) {
+                const thresholds_x = block_ctx_map.dc_thresholds[0].items;
+                const thresholds_y = block_ctx_map.dc_thresholds[1].items;
+                const thresholds_b = block_ctx_map.dc_thresholds[2].items;
+                for (0..r.ysize) |y| {
+                    for (0..r.xsize) |x| {
+                        const gy = r.y0 + y;
+                        const gx = r.x0 + x;
+                        const qy = img.channels.items[0].row(y)[x];
+                        const qx = img.channels.items[1].row(y)[x];
+                        const qb = img.channels.items[2].row(y)[x];
+                        var bucket_x: u8 = 0;
+                        var bucket_y: u8 = 0;
+                        var bucket_b: u8 = 0;
+                        for (thresholds_x) |t| {
+                            if (qx > t) bucket_x += 1;
+                        }
+                        for (thresholds_y) |t| {
+                            if (qy > t) bucket_y += 1;
+                        }
+                        for (thresholds_b) |t| {
+                            if (qb > t) bucket_b += 1;
+                        }
+                        var bucket = @as(usize, bucket_x);
+                        bucket *= thresholds_b.len + 1;
+                        bucket += bucket_b;
+                        bucket *= thresholds_y.len + 1;
+                        bucket += bucket_y;
+                        quant_dc_buckets[gy * fd.xsize_blocks + gx] = @intCast(bucket);
+                    }
                 }
             }
         }
@@ -1837,81 +1903,77 @@ pub fn decodeLossyFrame(
                     }
                 }
             }
-            if (count != r.xsize * r.ysize) return error.UnsupportedVarDct; // DCT-8 only
-            for (0..count) |i| {
-                const acs = img.channels.items[2].row(0)[i];
-                const qf = img.channels.items[2].row(1)[i];
-                if (acs != 0) return error.UnsupportedVarDct; // only DCT-8
-                if (qf < 0 or qf >= quant_mod_kQuantMax())
-                    return error.InvalidQuantField;
-            }
-            // Unpack the qf field, EPF sharpness and DC buckets row-wise.
-            var num: usize = 0;
-            for (0..r.ysize) |y| {
-                for (0..r.xsize) |x| {
-                    const sharpness = img.channels.items[3].row(y)[x];
-                    if (sharpness < 0 or sharpness >= 8)
-                        return error.UnsupportedFrameFeatures;
-                    if (sharp_ok)
-                        epf_sharp[(r.y0 + y) * fd.xsize_blocks + r.x0 + x] =
-                            @intCast(sharpness);
-                    const qf = img.channels.items[2].row(1)[num];
-                    qf_field[(r.y0 + y) * fd.xsize_blocks + r.x0 + x] = 1 +
-                        std.math.clamp(
-                            qf,
-                            0,
-                            quant_mod_kQuantMax() - 1,
+            // AC strategies, quant field, EPF sharpness
+            // (`DecodeAcMetadata`): the acs/qf arrays carry one entry per
+            // *varblock* (top-left 8x8 position); covered positions are
+            // skipped.
+            {
+                const row1 = img.channels.items[2].row(0);
+                const row2 = img.channels.items[2].row(1);
+                const xlim = @min(fd.xsize_blocks, r.x0 + r.xsize);
+                const ylim = @min(fd.ysize_blocks, r.y0 + r.ysize);
+                var num: usize = 0;
+                for (0..r.ysize) |iy| {
+                    const y = r.y0 + iy;
+                    for (0..r.xsize) |ix| {
+                        const x = r.x0 + ix;
+                        const sharpness = img.channels.items[3].row(iy)[ix];
+                        if (sharpness < 0 or sharpness >= 8)
+                            return error.UnsupportedFrameFeatures;
+                        if (sharp_ok)
+                            epf_sharp[y * fd.xsize_blocks + x] =
+                                @intCast(sharpness);
+                        if (acs_img.isValid(x, y)) continue;
+                        if (num >= count) return error.InvalidAcStrategy;
+                        const raw = row1[num];
+                        if (!AcStrategy.isRawStrategyValid(raw))
+                            return error.InvalidAcStrategy;
+                        used_acs |= @as(u32, 1) << @as(u5, @intCast(raw));
+                        const acs = AcStrategy.fromRawStrategy(@intCast(raw));
+                        // Varblocks must not overflow the AC group or the
+                        // DC group rect.
+                        const next_x_ac =
+                            (x / kGroupDimInBlocks + 1) * kGroupDimInBlocks;
+                        const next_y_ac =
+                            (y / kGroupDimInBlocks + 1) * kGroupDimInBlocks;
+                        if (x + acs.coveredBlocksX() > next_x_ac or
+                            x + acs.coveredBlocksX() > xlim)
+                        {
+                            return error.InvalidAcStrategy;
+                        }
+                        if (y + acs.coveredBlocksY() > next_y_ac or
+                            y + acs.coveredBlocksY() > ylim)
+                        {
+                            return error.InvalidAcStrategy;
+                        }
+                        acs_img.setNoBoundsCheck(
+                            x,
+                            y,
+                            @enumFromInt(raw),
                         );
-                    num += 1;
-                }
-            }
-            // DC buckets (num_dc_ctxs == 1 -> all zero; the general form
-            // follows DequantDC's threshold scan).
-            if (block_ctx_map.num_dc_ctxs > 1) {
-                const thresholds_x = block_ctx_map.dc_thresholds[0].items;
-                const thresholds_y = block_ctx_map.dc_thresholds[1].items;
-                const thresholds_b = block_ctx_map.dc_thresholds[2].items;
-                // DC planes hold floats now; libjxl buckets the *quantized*
-                // DC ints. Reconstruct the ints through the inverse steps.
-                for (0..r.ysize) |y| {
-                    for (0..r.xsize) |x| {
-                        const gy = r.y0 + y;
-                        const gx = r.x0 + x;
-                        const qy = intFromFloatRounded(dc[1][gy * fd.xsize_blocks + gx] / dc_factors[1]);
-                        const qx = intFromFloatRounded(dc[0][gy * fd.xsize_blocks + gx] / dc_factors[0]);
-                        const qb = intFromFloatRounded(dc[2][gy * fd.xsize_blocks + gx] / dc_factors[2]);
-                        var bucket_x: u8 = 0;
-                        var bucket_y: u8 = 0;
-                        var bucket_b: u8 = 0;
-                        for (thresholds_x) |t| {
-                            if (qx > t) bucket_x += 1;
-                        }
-                        for (thresholds_y) |t| {
-                            if (qy > t) bucket_y += 1;
-                        }
-                        for (thresholds_b) |t| {
-                            if (qb > t) bucket_b += 1;
-                        }
-                        var bucket = @as(usize, bucket_x);
-                        bucket *= thresholds_b.len + 1;
-                        bucket += bucket_b;
-                        bucket *= thresholds_y.len + 1;
-                        bucket += bucket_y;
-                        quant_dc_buckets[gy * fd.xsize_blocks + gx] = @intCast(bucket);
+                        qf_field[y * fd.xsize_blocks + x] = 1 +
+                            std.math.clamp(
+                                row2[num],
+                                0,
+                                quant_mod_kQuantMax() - 1,
+                            );
+                        num += 1;
                     }
                 }
             }
         }
     }
 
-    // EPF sigma (epf.cc ComputeSigma, DCT-8 subset) from the completed
-    // quant field and sharpness maps.
+    // EPF sigma (epf.cc ComputeSigma) from the completed quant field,
+    // sharpness map and AC strategy image (non-first blocks were already
+    // filled by their varblock's top-left pass).
     if (epf_iters > 0) {
         const lf_params = epf_mod.LoopFilterParams{};
-        epf_mod.computeSigmaDct8(
+        epf_mod.computeSigma(
             sigma,
             fd.xsize_blocks,
             fd.ysize_blocks,
+            &acs_img,
             epf_sharp,
             qf_field,
             quantizer.?.global_scale_float,
@@ -1947,38 +2009,52 @@ pub fn decodeLossyFrame(
             sec_fresh_open = true;
             sec = &sec_fresh;
         }
-        try tables.read(
-            allocator,
-            sec,
-            &st_global,
-            &fd,
-            false,
-        );
+        try dm.read(sec, &st_global, &fd);
+        // (The legacy RAW-table path keeps the JPEG-shaped DequantTables
+        // for the encoder; the decoder uses the full DequantMatrices.)
         const num_histo_bits = ceilLog2Nonzero(fd.num_groups);
         const num_histograms: usize = 1 +
             (if (num_histo_bits != 0)
                 @as(usize, @intCast(sec.readBits(num_histo_bits)))
             else
                 0);
-        if (num_histograms != 1) return error.UnsupportedFrameFeatures;
         const used_orders = U32Coder.read(
             coeff_order_mod.kOrderEnc,
             sec,
         );
-        try coeff_order_mod.decodeCoeffOrders(
+        orders = try allocator.alloc(
+            u32,
+            ac_strategy_mod.kCoeffOrderMaxSize,
+        );
+        orders_ok = true;
+        try coeff_order_mod.decodeCoeffOrdersGeneral(
             allocator,
             used_orders,
-            &orders,
+            used_acs,
+            orders,
             sec,
         );
+        // Compute the dequant tables for every used strategy
+        // (`EnsureComputed(used_acs)`).
+        try dm.ensureComputed(used_acs);
         try dec_ans.decodeHistograms(
             allocator,
             sec,
-            block_ctx_map.numACContexts(),
+            num_histograms * block_ctx_map.numACContexts(),
             &ac_code,
             &ac_context_map,
             false,
         );
+        // The number of AC histogram sets is used per group below.
+        ac_num_histograms = num_histograms;
+        if (debug_acs) {
+            std.debug.print("used_acs = 0x{x:0>8}, num_histograms = {d}\n", .{ used_acs, ac_num_histograms });
+            for (0..ac_strategy_mod.kNumValidStrategies) |o| {
+                if (used_acs & (@as(u32, 1) << @as(u5, @intCast(o))) != 0) {
+                    std.debug.print("  strategy {d}: {d} blocks\n", .{ o, acs_img.countBlocks(@enumFromInt(o)) });
+                }
+            }
+        }
     }
 
     // --- Reconstruction: XYB planes ---
@@ -1991,7 +2067,6 @@ pub fn decodeLossyFrame(
     const plane_h = if (upsampling != 1) coded_h else ysize;
     var xyb: [3][]f32 = undefined;
     var xyb_ok = false;
-    errdefer if (xyb_ok) for (&xyb) |p| allocator.free(p);
     defer if (xyb_ok) for (&xyb) |p| allocator.free(p);
     for (&xyb) |*p| {
         p.* = try allocator.alloc(f32, plane_w * plane_h);
@@ -2004,6 +2079,36 @@ pub fn decodeLossyFrame(
     // encoder-side multiplier.
     const x_dm: f32 = std.math.pow(f32, 1.0 / 1.25, @as(f32, @floatFromInt(frame.x_qm_scale)) - 2.0);
     const b_dm: f32 = std.math.pow(f32, 1.0 / 1.25, @as(f32, @floatFromInt(frame.b_qm_scale)) - 2.0);
+
+    // Per-frame scratch buffers for the largest possible varblock
+    // (32x32 blocks = 65536 coefficients) — the whole-image equivalent
+    // of libjxl's per-thread GroupDecCache.
+    const kMaxCoeff: usize = 64 * 32 * 32;
+    var qblock: [3][]i32 = undefined;
+    var fblock: [3][]f32 = undefined;
+    {
+        var q_ok = false;
+        for (&qblock) |*p| {
+            p.* = try allocator.alloc(i32, kMaxCoeff);
+            @memset(p.*, 0);
+        }
+        q_ok = true;
+    }
+    defer for (&qblock) |p| allocator.free(p);
+    {
+        for (&fblock) |*p| {
+            p.* = try allocator.alloc(f32, kMaxCoeff);
+        }
+    }
+    defer for (&fblock) |p| allocator.free(p);
+    const pixels: []f32 = try allocator.alloc(f32, kMaxCoeff);
+    defer allocator.free(pixels);
+    const idct_scratch: []f32 = try allocator.alloc(f32, kMaxCoeff);
+    defer allocator.free(idct_scratch);
+
+    // The histogram-set selector width (dec_group.cc
+    // `histo_selector_bits`).
+    const histo_selector_bits = ceilLog2Nonzero(ac_num_histograms);
 
     for (0..fd.num_groups) |g| {
         var sec_fresh: BitReader = undefined;
@@ -2027,11 +2132,16 @@ pub fn decodeLossyFrame(
             sec = &sec_fresh;
         }
         const rect = fd.blockGroupRect(g);
-        const order_slices = [3][]const u32{
-            orders[0][0..],
-            orders[1][0..],
-            orders[2][0..],
-        };
+
+        // Select this group's AC histogram set (GetBlockFromBitstream::
+        // Init): `histo_selector_bits` bits ahead of the ANS stream.
+        var cur_histogram: usize = 0;
+        if (histo_selector_bits != 0) {
+            cur_histogram = sec.readBits(histo_selector_bits);
+        }
+        if (cur_histogram >= ac_num_histograms)
+            return error.InvalidANSStream;
+        const ctx_offset = cur_histogram * block_ctx_map.numACContexts();
 
         var reader = try dec_ans.ANSSymbolReader.create(
             allocator,
@@ -2045,79 +2155,132 @@ pub fn decodeLossyFrame(
         );
         defer cache.deinit();
 
-        var block: [3][64]i32 = undefined;
-        var fblock: [64]f32 = undefined;
-        var dequant_y_cache: [64]f32 = undefined;
-        var pixels: [64]f32 = undefined;
-
         for (0..rect.ysize) |by| {
             const qdc_row = quant_dc_buckets[(rect.y0 + by) * fd.xsize_blocks + rect.x0 ..][0..rect.xsize];
             const qf_row = qf_field[(rect.y0 + by) * fd.xsize_blocks + rect.x0 ..][0..rect.xsize];
-            for (0..rect.xsize) |bx| {
-                const ty = (rect.y0 + by) >> 3;
+            // CfL ratios of the color tile containing this row's blocks
+            // (per-varblock ratios are read from the tile of the
+            // varblock's top-left below).
+            const ty = (rect.y0 + by) >> 3;
+
+            var bx: usize = 0;
+            while (bx < rect.xsize) {
+                const acs = acs_img.at(rect.x0 + bx, rect.y0 + by);
+                const llf_x = acs.coveredBlocksX();
+                // Covered (non-top-left) positions of a varblock: skip.
+                if (!acs.isFirstBlock()) {
+                    bx += llf_x;
+                    continue;
+                }
+                const llf_y = acs.coveredBlocksY();
+                const log2cb = acs.log2CoveredBlocks();
+                const covered_blocks = llf_x * llf_y;
+                const size = covered_blocks * 64;
+                const strategy = acs.strategy;
+                const ord_bucket: usize = kStrategyOrder[acs.rawStrategy()];
+                // CfL ratios of the tile of the varblock's top-left.
                 const tx = (rect.x0 + bx) >> 3;
-                const cc_x = cfl.ytoXRatio(cfl.ytox_map[ty * cfl.map_w + tx]);
-                const cc_b = cfl.ytoBRatio(cfl.ytob_map[ty * cfl.map_w + tx]);
+                const ratio_x = cfl.ytoXRatio(cfl.ytox_map[ty * cfl.map_w + tx]);
+                const ratio_b = cfl.ytoBRatio(cfl.ytob_map[ty * cfl.map_w + tx]);
                 const quant = qf_row[bx];
                 const scaled = q.inv_global_scale / @as(f32, @floatFromInt(quant));
 
+                for (&qblock) |*qb| @memset(qb.*[0..size], 0);
+
+                // Coefficients, channel order Y, X, B (libjxl
+                // `for (int c : {1, 0, 2})`).
                 for ([3]usize{ 1, 0, 2 }) |c| {
-                    @memset(&block[c], 0);
-                    const row = cache.nzeros[c][by * 32 ..][0..32];
+                    const order = orders[coeffOrderOffset(ord_bucket, c)..][0..size];
+                    // The nzeros rows span the whole covered rectangle
+                    // (`y * nzeros_stride` indexing in
+                    // decodeACVarBlock), so hand it the plane tail.
+                    const row = cache.nzeros[c][by * 32 ..];
                     const top: ?[]const i32 = if (by == 0)
                         null
                     else
-                        cache.nzeros[c][(by - 1) * 32 ..][0..32];
+                        cache.nzeros[c][(by - 1) * 32 ..];
                     try ac_coefficient.decodeACVarBlock(
                         &reader,
                         sec,
                         ac_context_map.items,
-                        order_slices[c],
+                        order,
+                        ord_bucket,
+                        log2cb,
+                        llf_x,
+                        llf_y,
                         row,
                         top,
+                        ctx_offset,
                         c,
                         bx,
                         bx,
                         qdc_row,
+                        @intCast(quant),
                         &block_ctx_map,
-                        &block[c],
+                        qblock[c],
                     );
+                }
 
-                    // Dequant (+ bias, + CfL from the dequantized Y).
-                    const dm: f32 = if (c == 0) x_dm else if (c == 2) b_dm else 1.0;
-                    for (0..64) |k| {
-                        fblock[k] = transform_lossy.adjustQuantBias(
+                // Dequant (+ bias) with the strategy's table; CfL from the
+                // dequantized Y applies to the whole varblock
+                // (DequantBlock/DequantLane semantics).
+                for ([3]usize{ 1, 0, 2 }) |c| {
+                    const dmul: f32 = if (c == 0) x_dm else if (c == 2) b_dm else 1.0;
+                    const mat = dm.matrix(strategy, c);
+                    const bq = qblock[c];
+                    const fb = fblock[c];
+                    for (0..size) |k| {
+                        fb[k] = transform_lossy.adjustQuantBias(
                             c,
-                            block[c][k],
+                            bq[k],
                             &biases,
-                        ) * (tables.table[c * 64 + k] * (scaled * dm));
+                        ) * (mat[k] * (scaled * dmul));
                     }
-                    if (c == 1) {
-                        // Y first: no CfL.
-                    } else {
-                        const cc = if (c == 0) cc_x else cc_b;
-                        if (cc != 0) {
-                            for (0..64) |k| {
-                                fblock[k] += cc * dequant_y_cache[k];
-                            }
-                        }
+                }
+                if (ratio_x != 0) {
+                    for (0..size) |k| {
+                        fblock[0][k] += ratio_x * fblock[1][k];
                     }
-                    if (c == 1) {
-                        @memcpy(&dequant_y_cache, &fblock);
+                }
+                if (ratio_b != 0) {
+                    for (0..size) |k| {
+                        fblock[2][k] += ratio_b * fblock[1][k];
                     }
-                    // DC in, IDCT, clipped pixel writes.
-                    fblock[0] = dc[c][(rect.y0 + by) * fd.xsize_blocks + rect.x0 + bx];
-                    transform_lossy.dct8Inverse(&fblock, &pixels);
-                    const px0 = (rect.x0 + bx) * 8;
-                    const py0 = (rect.y0 + by) * 8;
+                }
+
+                // LLF from the (smoothed) DC grid (LowestFrequenciesFromDC).
+                for (0..3) |c| {
+                    const dc_row = dc[c][(rect.y0 + by) * fd.xsize_blocks + rect.x0 + bx ..];
+                    transform_lossy.lowestFrequenciesFromDC(
+                        strategy,
+                        dc_row,
+                        fd.xsize_blocks,
+                        fblock[c][0..size],
+                    );
+                }
+
+                // IDCT + clipped pixel writes.
+                const w = llf_x * 8;
+                const h = llf_y * 8;
+                const px0 = (rect.x0 + bx) * 8;
+                const py0 = (rect.y0 + by) * 8;
+                for (0..3) |c| {
+                    transform_lossy.transformToPixels(
+                        strategy,
+                        fblock[c][0..size],
+                        pixels,
+                        w,
+                        idct_scratch,
+                    );
                     var yy: usize = 0;
-                    while (yy < 8 and py0 + yy < plane_h) : (yy += 1) {
+                    while (yy < h and py0 + yy < plane_h) : (yy += 1) {
                         var xx: usize = 0;
-                        while (xx < 8 and px0 + xx < plane_w) : (xx += 1) {
-                            xyb[c][(py0 + yy) * plane_w + px0 + xx] = pixels[yy * 8 + xx];
+                        while (xx < w and px0 + xx < plane_w) : (xx += 1) {
+                            xyb[c][(py0 + yy) * plane_w + px0 + xx] = pixels[yy * w + xx];
                         }
                     }
                 }
+                bx += llf_x;
             }
         }
         if (!reader.checkANSFinalState()) return error.InvalidANSStream;
@@ -2259,21 +2422,6 @@ fn intFromFloatRounded(v: f32) i32 {
     return @intFromFloat(@round(v));
 }
 
-fn envIsSet(name: []const u8) bool {
-    // start parameter (argv/envp) is not available portably; scan
-    // /proc/self/environ on Linux as the debug path.
-    var buf: [64]u8 = undefined;
-    if (name.len >= buf.len) return false;
-    @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-    var f = std.fs.openFileAbsolute("/proc/self/environ", .{}) catch return false;
-    defer f.close();
-    var data_buf: [16384]u8 = undefined;
-    const n = f.readAll(&data_buf) catch return false;
-    var it = std.mem.splitScalar(u8, data_buf[0..n], 0);
-    while (it.next()) |kv| {
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
-        if (std.mem.eql(u8, kv[0..eq], name)) return true;
-    }
-    return false;
-}
+/// Debug switch for the AC-strategy dump (no portable getenv in this
+/// std; flip the constant when diagnosing varblock files).
+pub var debug_acs: bool = false;

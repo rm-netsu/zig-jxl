@@ -6,9 +6,9 @@
 # build on PATH).
 set -u
 mkdir -p /tmp/xval_effort
-cd /tmp/xval_effort
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PORT=$ROOT/zig-out/bin/jxltool
+cd "$ROOT"
+PORT="$ROOT"/zig-out/bin/jxltool
 DBG=$ROOT/zig-out/bin/jxldbg
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "PASS: $1"; }

@@ -2,9 +2,11 @@
 # Full regression sweep after the LoopFilter/BlendingInfo/PackSigned header
 # fixes: stills (both directions), ICC, JPEG transcode, animations.
 set -u
-cd /tmp/xval
-export PATH=/home/z/my-project/work/ref/libjxl-0.12.0/build/tools:$PATH
-PORT=/home/z/my-project/work/jxl-zig/zig-out/bin/jxltool
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+XDIR=${XDIR:-/tmp/xval}
+mkdir -p "$XDIR"
+cd "$XDIR"
+PORT="$ROOT/zig-out/bin/jxltool"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }
@@ -60,7 +62,7 @@ for jpg in baseline_444.jpg progressive_420.jpg gray_baseline.jpg restart_420.jp
 done
 
 echo "--- 5. animations (decode + encode) ---"
-VDIR=/home/z/my-project/work/jxl-zig/validation
+VDIR="$ROOT"/validation
 bash $VDIR/xval_anim_decode.sh > /tmp/anim_dec.log 2>&1
 tail -1 /tmp/anim_dec.log
 dp=$(tail -1 /tmp/anim_dec.log | grep -oP 'pass=\K[0-9]+'); df=$(tail -1 /tmp/anim_dec.log | grep -oP 'fail=\K[0-9]+')

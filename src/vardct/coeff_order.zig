@@ -946,3 +946,193 @@ test "coeff order context values" {
     try std.testing.expectEqual(@as(usize, 7), coeffOrderContext(100));
     try std.testing.expectEqual(@as(usize, 7), coeffOrderContext(64));
 }
+
+// ---------------------------------------------------------------------------
+// General coefficient orders (all 13 buckets, any AC strategy)
+// ---------------------------------------------------------------------------
+
+const ac_strategy_mod = @import("ac_strategy.zig");
+const AcStrategy = ac_strategy_mod.AcStrategy;
+const kStrategyOrder = ac_strategy_mod.kStrategyOrder;
+const coeffOrderOffset = ac_strategy_mod.coeffOrderOffset;
+
+/// Port of libjxl `DecodeCoeffOrders` over all 27 strategies / 13 order
+/// buckets: `used_acs` is the frame's AC-strategy mask (drives which
+/// natural orders are materialized), `used_orders` the custom-order
+/// bitfield of the AC global section. `orders` is the caller's flat
+/// `kCoeffOrderMaxSize` array; the strategy's scan order lives at
+/// `orders[coeffOrderOffset(kStrategyOrder[raw], c) ..][0..size]`.
+pub fn decodeCoeffOrdersGeneral(
+    allocator: Allocator,
+    used_orders: u32,
+    used_acs: u32,
+    orders: []u32,
+    br: *BitReader,
+) !void {
+    var computed: u32 = 0;
+    var code = dec_ans.ANSCode{};
+    defer code.deinit(allocator);
+    var context_map: std.ArrayList(u8) = .empty;
+    defer context_map.deinit(allocator);
+    var reader: ?dec_ans.ANSSymbolReader = null;
+    defer if (reader) |*r| r.deinit();
+
+    // Bitstream does not have histograms if no coefficient order is used.
+    if (used_orders != 0) {
+        try dec_ans.decodeHistograms(
+            allocator,
+            br,
+            kPermutationContexts,
+            &code,
+            &context_map,
+            false,
+        );
+        reader = try dec_ans.ANSSymbolReader.create(allocator, &code, br, 0);
+    }
+
+    var acs_mask: u32 = 0;
+    for (0..ac_strategy_mod.kNumValidStrategies) |o| {
+        if (used_acs & (@as(u32, 1) << @as(u5, @intCast(o))) == 0) continue;
+        acs_mask |= @as(u32, 1) << @as(u4, @intCast(kStrategyOrder[o]));
+    }
+
+    // Scratch natural-order storage (max size: 256x256 blocks = 65536).
+    const natural = try allocator.alloc(u32, ac_strategy_mod.kCoeffOrderMaxSize);
+    defer allocator.free(natural);
+
+    for (0..ac_strategy_mod.kNumValidStrategies) |o| {
+        const ord: usize = kStrategyOrder[o];
+        if (computed & (@as(u32, 1) << @as(u4, @intCast(ord))) != 0) continue;
+        computed |= @as(u32, 1) << @as(u4, @intCast(ord));
+        const acs = AcStrategy.fromRawStrategy(@intCast(o));
+        const used = acs_mask & (@as(u32, 1) << @as(u4, @intCast(ord))) != 0;
+
+        const llf = acs.coveredBlocksX() * acs.coveredBlocksY();
+        const size = 64 * llf;
+
+        if (used or (used_orders & (@as(u32, 1) << @as(u4, @intCast(ord))) != 0)) {
+            ac_strategy_mod.computeNaturalCoeffOrder(acs, natural[0..size]);
+        }
+
+        if (used_orders & (@as(u32, 1) << @as(u4, @intCast(ord))) == 0) {
+            // No need to set the default order if no ACS uses this order.
+            if (used) {
+                for (0..3) |c| {
+                    @memcpy(
+                        orders[coeffOrderOffset(ord, c)..][0..size],
+                        natural[0..size],
+                    );
+                }
+            }
+        } else {
+            for (0..3) |c| {
+                if (used) {
+                    const dest = orders[coeffOrderOffset(ord, c)..][0..size];
+                    try readPermutation(
+                        allocator,
+                        llf,
+                        size,
+                        dest,
+                        br,
+                        &reader.?,
+                        context_map.items,
+                    );
+                    for (0..size) |k| {
+                        dest[k] = natural[dest[k]];
+                    }
+                } else {
+                    // Consume (and discard) the permutation.
+                    try readPermutation(
+                        allocator,
+                        llf,
+                        size,
+                        null,
+                        br,
+                        &reader.?,
+                        context_map.items,
+                    );
+                }
+            }
+        }
+    }
+    if (used_orders != 0) {
+        if (!reader.?.checkANSFinalState()) return error.InvalidANSStream;
+    }
+}
+
+test "general coeff orders: natural fills for every used strategy" {
+    const alloc = std.testing.allocator;
+    const orders = try alloc.alloc(u32, ac_strategy_mod.kCoeffOrderMaxSize);
+    defer alloc.free(orders);
+    // used_orders = 0 (no custom orders), all strategies used: every
+    // bucket's natural order must be materialized.
+    var br = brEmpty();
+    try decodeCoeffOrdersGeneral(alloc, 0, 0xFFFFFFFF, orders, &br);
+    const natural = naturalOrder8x8();
+    // Bucket 0 (DCT-8).
+    for (0..3) |c| {
+        try std.testing.expectEqualSlices(
+            u32,
+            &natural,
+            orders[coeffOrderOffset(0, c)..][0..64],
+        );
+    }
+    // Bucket 1 (IDENTITY): also a 64-entry order, distinct from zig-zag
+    // after the head? (IDENTITY's natural order is the same 8x8 order.)
+    // Bucket 2 (DCT16X16): 256 entries, permutation of 0..255.
+    {
+        var seen = try alloc.alloc(bool, 256);
+        defer alloc.free(seen);
+        @memset(seen, false);
+        for (orders[coeffOrderOffset(2, 0)..][0..256]) |v| {
+            try std.testing.expect(!seen[v]);
+            seen[v] = true;
+        }
+    }
+    // Bucket 11 (DCT256X256): 65536 entries.
+    {
+        var seen = try alloc.alloc(bool, 65536);
+        defer alloc.free(seen);
+        @memset(seen, false);
+        for (orders[coeffOrderOffset(11, 0)..][0..65536]) |v| {
+            try std.testing.expect(!seen[v]);
+            seen[v] = true;
+        }
+    }
+}
+
+test "general coeff orders: DCT-8 custom order stream decodes identically" {
+    const alloc = std.testing.allocator;
+    // The 8x8-specific encoder writes the same stream shape the general
+    // decoder consumes (one histogram set + three skip=1/size=64
+    // permutations); decoding through the general path must give the
+    // identical per-channel orders.
+    var orders: [3][64]u32 = undefined;
+    for (0..3) |c| {
+        orders[c] = naturalOrder8x8();
+        std.mem.swap(u32, &orders[c][1], &orders[c][2]);
+        std.mem.reverse(u32, orders[c][40..64]);
+        orders[c][0] = 0;
+    }
+    var w = BitWriter.init(alloc);
+    defer w.deinit();
+    try encodeCoeffOrders(alloc, 1, &orders, &w);
+    w.zeroPadToByte();
+    var br = BitReader.init(w.getSpan());
+    const flat = try alloc.alloc(u32, ac_strategy_mod.kCoeffOrderMaxSize);
+    defer alloc.free(flat);
+    try decodeCoeffOrdersGeneral(alloc, 1, 1, flat, &br);
+    for (0..3) |c| {
+        try std.testing.expectEqualSlices(
+            u32,
+            &orders[c],
+            flat[coeffOrderOffset(0, c)..][0..64],
+        );
+    }
+    try br.close();
+}
+
+/// An empty bit reader for the used_orders = 0 path (nothing is read).
+fn brEmpty() BitReader {
+    return BitReader.init(&[_]u8{});
+}

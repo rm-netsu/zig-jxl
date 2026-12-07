@@ -93,3 +93,18 @@ Working directory for the scripts: any dir with the test corpus
   (djxl dithers), patches shrink the corpus 76-91%, the DCT-8-only cjxl
   subset (`-d 1 -e 1 --epf 0` x gaborish x patches) decodes
   pixel-exact, and default cjxl lossy (varblocks+EPF) is rejected.
+- `xval_varblocks.sh`  - round 13: the full VarDCT pixel decoder
+                         (varblocks). cjxl -d D default effort (and the
+                         e1..e10 ladder, EPF levels, resampling/noise
+                         combos, lossy patches) -> port == djxl (linear
+                         PFM, float noise); streaming-API multi-histogram
+                         files built with `make_streaming.c`
+                         (g++ -I<libjxl>/lib/include -L<libjxl>/build/lib
+                         -ljxl) -> port == djxl; port -d 1 regression.
+                         Builds its own corpus; needs cjxl/djxl on PATH.
+
+Corpus setup (fresh machines): the suites regenerate most inputs, but a
+few reuse a work directory: `python3 validation/gen_test_images.py
+/tmp/xval`, `validation/gen_icc.c` (lcms2) into /tmp/xval, and the
+animation corpus (two PPMs -> `make_apng.py` -> `cjxl -d 0`) — see the
+individual scripts.

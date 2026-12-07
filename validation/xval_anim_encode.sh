@@ -2,9 +2,9 @@
 # Animation ENCODE validation: port encode-anim -> djxl APNG -> compare with
 # source frames (pixels + durations).
 set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd /tmp/xval
-export PATH=/home/z/my-project/work/ref/libjxl-0.12.0/build/tools:$PATH
-PORT=/home/z/my-project/work/jxl-zig/zig-out/bin/jxltool
+PORT="$ROOT/zig-out/bin/jxltool"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }

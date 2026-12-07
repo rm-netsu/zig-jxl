@@ -780,12 +780,18 @@ fn decodeACGroup(
                     br,
                     st.ac_context_map.items,
                     orders[c],
+                    0, // kStrategyOrder[DCT]
+                    0, // log2 covered blocks (single 8x8 block)
+                    1,
+                    1,
                     row,
                     top,
+                    0, // ctx_offset (single histogram set)
                     c,
                     sbx[c],
                     bx,
                     qdc_row,
+                    1, // qf is constant 1 for JPEG transcode
                     &st.block_ctx_map,
                     &block,
                 );

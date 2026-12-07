@@ -22,8 +22,9 @@
 #  H. patches + EPF combo both directions
 #  I. regression: plain -d D (no epf/noise/resampling) unchanged
 set -u
-cd "$(dirname "$0")/.."
-PORT=./zig-out/bin/jxltool
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+PORT="$ROOT/zig-out/bin/jxltool"
 CJXL=${CJXL:-cjxl}
 DJXL=${DJXL:-djxl}
 PY=${PYTHON:-python3}

@@ -31,10 +31,16 @@ synthesis** (`--photon-noise ISO`, the cjxl `--photon_noise_iso`
 model, both directions: the per-frame LUT, the xorshift128+ per-tile
 noise input, the convolve/add stages), plus LZ77/RLE
 in the entropy streams, and
-the **lossless JPEG transcode path (VarDCT)**. The VarDCT implementation is the
-JPEG-recompression subset: kVarDCT frames carrying JPEG DCT coefficients with
-RAW quant tables, exactly the codestream libjxl's `ComputeJPEGTranscodingData`
-produces — no general-purpose lossy VarDCT, no noise/splines. The architecture
+the **lossless JPEG transcode path (VarDCT)**, and **the full VarDCT pixel
+decoder** (round 13): every AC strategy / varblock size (all 27
+strategies, DCTs up to 256x256 and the IDENTITY / 2X2 / 4X4 / 4X8 /
+8X4 / AFV arrangements), the full 17-table DequantMatrices with all
+QuantEncoding modes, all 13 coefficient-order buckets, multi-set AC
+histograms (streaming-API files), the DC extra-precision scaling,
+global-tree-less frames and the all-default frame header —
+**default-effort cjxl lossy files decode** (varblocks + adaptive
+quantization + EPF + patches + noise + upsampling), pixel-exact to
+float noise against djxl. The architecture
 mirrors libjxl's module layout so the remaining features have obvious extension
 points.
 
@@ -364,24 +370,34 @@ palette options mirror cjxl's `--modular_palette_colors` /
     correlated red/green grain on the XYB planes with the DC-level
     chroma-from-luma ratios. `cjxl --photon_noise_iso` files decode
     bit-for-noise identically to djxl.
-- Lossy VarDCT (`-d D`) is the DCT-8 XYB subset: RGB input only (no
-  gray/alpha), single pass, constant quant field (libjxl's
-  `q = 0.79/d` branch — files are valid and djxl-decodable, just
-  larger than cjxl's Butteraugli-driven output). The in-loop filters
-  are complete: gaborish, **EPF** (`--epf 0..3`) and **noise**
-  (`--photon-noise`) work in both directions, and the **VarDCT
-  upsampling** (`--resampling 2|4|8`) uses the same NLEE stages. The
-  decoder accepts the matching cjxl subset (`cjxl -d D -e 1 --epf
-  0..3 [--gaborish 0] [--patches 0|1] [--resampling 2|4|8]
-  [--photon_noise_iso N]`, validated pixel-exact to float noise
-  against djxl); default cjxl lossy files (varblocks > 8x8, adaptive
-  quantization) and the remaining VarDCT shapes (JPEG transcode keeps
-  its own path; splines, kDCFrame progressive DC) are rejected.
-- VarDCT support beyond that remains the JPEG-transcode subset: no
-  varblocks > 8x8, no chroma-from-luma for lossy (non-JPEG) encoding,
-  and custom coefficient orders / CfL are written only in the shapes
-  the JPEG path produces (DCT-8 orders bucket 0, 444 CfL maps).
-  Files that use other shapes are rejected.
+- **The decoder of the full VarDCT pixel path** (round 13): every AC
+  strategy — plain DCTs up to 256x256 and the special IDENTITY /
+  DCT2X2 / DCT4X4 / DCT4X8 / DCT8X4 / AFV0-3 block arrangements — with
+  the matching per-strategy natural/custom coefficient orders (all 13
+  order buckets), the full 17-table `DequantMatrices` (library,
+  custom DCT-band, DCT2/4/4X8/AFV and RAW encodings), multi-set AC
+  histograms with per-group selectors (streaming-API files), the
+  DC-group `extra_precision` scaling, frames without a global MA tree
+  (per-stream local trees) and the all-default frame header.
+  **Default cjxl lossy files decode** (`cjxl -d D` at any effort,
+  varblocks + adaptive quantization + EPF + patches + noise +
+  upsampling combined), validated pixel-exact to float noise against
+  djxl (`validation/xval_varblocks.sh`, 56 checks: distances
+  0.5..5 x 7 images incl. 16-bit/gray/odd/multi-group, the effort
+  ladder e1..e10, EPF 0..3, resampling+photon-noise combos, lossy
+  patches, and two streaming-API multi-histogram files produced with
+  `validation/make_streaming.c`).
+- Lossy VarDCT **encoding** (`-d D`) remains the DCT-8 XYB subset: RGB
+  input only (no gray/alpha), single pass, constant quant field
+  (libjxl's `q = 0.79/d` branch — files are valid and
+  djxl-decodable, just larger than cjxl's Butteraugli-driven output;
+  the varblock search of `enc_ac_strategy.cc` is the not-ported
+  piece). The in-loop filters are complete: gaborish, **EPF**
+  (`--epf 0..3`) and **noise** (`--photon-noise`) work in both
+  directions, and the **VarDCT upsampling** (`--resampling 2|4|8`)
+  uses the same NLEE stages. Remaining decode-side rejections:
+  chroma-subsampled lossy (the pixel path is 444-only), splines,
+  kDCFrame progressive DC and multi-pass lossy.
 - 4-component (CMYK/YCCK) JPEGs and sampling patterns outside the
   444/422/420/440 grid (e.g. 4x1) are rejected — the same files libjxl
   v0.12.0 itself rejects (SetColorTransformFromJpegData /
@@ -389,7 +405,7 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Testing
 
-`zig build test` runs 308 tests: unit tests per module plus image
+`zig build test` runs 320 tests: unit tests per module plus image
 roundtrips (solid/gradient/noise × 8/16-bit × gray/RGB/alpha ×
 single/multi-group), float roundtrips (fp32/fp16, HDR-valued, gray/RGB,
 multi-group, responsive), ANS stress roundtrips (random token streams

@@ -21,6 +21,8 @@
 
 const std = @import("std");
 const nlee = @import("../base/nlee.zig");
+const ac_strategy_mod = @import("ac_strategy.zig");
+const AcStrategyImage = ac_strategy_mod.AcStrategyImage;
 
 /// `kInvSigmaNum` = 4 * (sqrt(0.5)-1), so that Weight(sigma) = 0.5.
 pub const kInvSigmaNum: f32 = -1.1715728752538099024;
@@ -68,6 +70,41 @@ pub fn computeSigmaDct8(
                 (quant_scale * qf * kInvSigmaNum);
             const s = @min(-1e-4, sigma_quant * lf.epf_sharp_lut[sharpness[i]]);
             sigma[i] = 1.0 / s;
+        }
+    }
+}
+
+/// General `ComputeSigma` (epf.cc): walks the 8x8-block grid, skips
+/// covered (non-top-left) positions of multi-block strategies and fills
+/// the whole covered rectangle from the varblock's top-left quant field
+/// value and each covered position's own sharpness.
+pub fn computeSigma(
+    sigma: []f32,
+    xb: usize,
+    yb: usize,
+    acs_img: *const AcStrategyImage,
+    sharpness: []const u8,
+    qf_field: []const i32,
+    quant_scale: f32,
+    lf: *const LoopFilterParams,
+) void {
+    for (0..yb) |by| {
+        for (0..xb) |bx| {
+            const acs = acs_img.at(bx, by);
+            if (!acs.isFirstBlock()) continue;
+            const qf: f32 = @floatFromInt(qf_field[by * xb + bx]);
+            const sigma_quant = lf.epf_quant_mul /
+                (quant_scale * qf * kInvSigmaNum);
+            for (0..acs.coveredBlocksY()) |iy| {
+                for (0..acs.coveredBlocksX()) |ix| {
+                    const i = (by + iy) * xb + bx + ix;
+                    const s = @min(
+                        -1e-4,
+                        sigma_quant * lf.epf_sharp_lut[sharpness[i]],
+                    );
+                    sigma[i] = 1.0 / s;
+                }
+            }
         }
     }
 }

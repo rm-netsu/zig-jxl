@@ -231,22 +231,36 @@ pub fn tokenizeCoefficients(
     }
 }
 
-/// Port of `DecodeACVarBlock` for 8x8 blocks (single pass). `qdc_row` is
-/// the DC-bucket row of the current group row (group-relative slice).
+/// Port of `DecodeACVarBlock` for any AC strategy (single pass): the
+/// number of coefficients is `covered_blocks * 64` in the strategy's
+/// layout, the first `covered_blocks` natural-order positions (the LLF)
+/// are not coded, and the nzeros context rows are filled over the whole
+/// covered rectangle. `order` is the strategy's scan order slice,
+/// `ord` its kStrategyOrder bucket, `ctx_offset` the histogram-set
+/// offset (multi-histogram frames), `qf` the varblock's raw quant field
+/// value (top-left position; 1 for the constant JPEG-transcode shape).
 pub fn decodeACVarBlock(
     reader: *dec_ans.ANSSymbolReader,
     br: *BitReader,
     context_map: []const u8,
-    orders: []const u32,
+    order: []const u32,
+    ord: usize,
+    log2_covered_blocks: usize,
+    covx: usize,
+    covy: usize,
     row_nzeros: []i32,
     row_nzeros_top: ?[]const i32,
+    ctx_offset: usize,
     c: usize,
     bx: usize,
     lbx: usize,
     qdc_row: []const u8,
+    qf: u32,
     block_ctx_map: *const BlockCtxMap,
-    block: *[kDCTBlockSize]i32,
+    block: []i32,
 ) !void {
+    const covered_blocks = @as(usize, 1) << @as(u6, @intCast(log2_covered_blocks));
+    const size = covered_blocks * kDCTBlockSize;
     const predicted_nzeros = block_context.predictFromTopAndLeft(
         row_nzeros_top,
         row_nzeros,
@@ -254,11 +268,6 @@ pub fn decodeACVarBlock(
         32,
     );
 
-    const ord: usize = 0; // kStrategyOrder[DCT]
-    const order = orders[0..kDCTBlockSize];
-
-    // qf is constant 1 for JPEG transcode.
-    const qf: u32 = 1;
     const block_ctx = block_ctx_map.context(
         qdc_row[lbx],
         qf,
@@ -268,28 +277,34 @@ pub fn decodeACVarBlock(
     const nzero_ctx = block_ctx_map.nonZeroContext(
         @intCast(@max(predicted_nzeros, 0)),
         block_ctx,
-    );
+    ) + ctx_offset;
 
     const nzeros = reader.readHybridUint(
         nzero_ctx,
         br,
         context_map,
     );
-    if (nzeros > kDCTBlockSize - 1) return error.InvalidACNzeros;
-    row_nzeros[bx] = @intCast(nzeros);
+    if (nzeros > size - covered_blocks) return error.InvalidACNzeros;
+    // Fill the nzeros rows over the covered blocks with the average.
+    for (0..covy) |y| {
+        for (0..covx) |x| {
+            row_nzeros[bx + x + y * 32] = @intCast(
+                (nzeros + covered_blocks - 1) >> @as(u6, @intCast(log2_covered_blocks)),
+            );
+        }
+    }
 
-    const histo_offset = block_ctx_map.zeroDensityContextsOffset(
-        block_ctx,
-    );
-    var prev: usize = if (nzeros > kDCTBlockSize / 16) 0 else 1;
+    const histo_offset = ctx_offset +
+        block_ctx_map.zeroDensityContextsOffset(block_ctx);
+    var prev: usize = if (nzeros > size / 16) 0 else 1;
     var nz_remaining: usize = nzeros;
-    var k: usize = 1;
-    while (k < kDCTBlockSize and nz_remaining != 0) : (k += 1) {
+    var k: usize = covered_blocks; // LLF coefficients are not coded.
+    while (k < size and nz_remaining != 0) : (k += 1) {
         const ctx = histo_offset + block_context.zeroDensityContext(
             nz_remaining,
             k,
-            1,
-            0,
+            covered_blocks,
+            log2_covered_blocks,
             prev,
         );
         const u_coeff = reader.readHybridUint(

@@ -11,8 +11,8 @@
 set -u
 cd "$(dirname "$0")/.."
 JXLTOOL=${JXLTOOL:-zig-out/bin/jxltool}
-CJXL=${CJXL:-/tmp/libjxl-build/tools/cjxl}
-DJXL=${DJXL:-/tmp/libjxl-build/tools/djxl}
+CJXL=${CJXL:-cjxl}
+DJXL=${DJXL:-djxl}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/img"

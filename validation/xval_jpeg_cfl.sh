@@ -10,9 +10,9 @@
 # 4. size table: port old shape (--no-cfl --no-coeff-reorder) vs port new
 #    default vs cjxl default.
 set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd /tmp/xval
-export PATH=/home/z/my-project/work/ref/libjxl-0.12.0/build/tools:$PATH
-PORT=/home/z/my-project/work/jxl-zig/zig-out/bin/jxltool
+PORT="$ROOT/zig-out/bin/jxltool"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }

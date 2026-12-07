@@ -7,9 +7,11 @@
 # - port fp16 -> djxl PFM (values exact)
 # - regression: int stills + jpeg transcode quick sweep
 set -u
-mkdir -p /tmp/xval_float && cd /tmp/xval_float
-export PATH=/home/z/my-project/work/ref/libjxl-0.12.0/build/tools:$PATH
-PORT=/home/z/my-project/work/jxl-zig/zig-out/bin/jxltool
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+XDIR=${XDIR:-/tmp/xval_float}
+mkdir -p "$XDIR"
+cd "$XDIR"
+PORT="$ROOT/zig-out/bin/jxltool"
 PY=python3
 pass=0; fail=0; skip=0
 ok()   { pass=$((pass+1)); }
@@ -125,7 +127,7 @@ for img in hdr.pfm big.pfm extreme.pfm f16grid.pfm f16big.pfm; do
 done
 
 echo "=== 5. regression: int stills ==="
-$PY /home/z/my-project/work/jxl-zig/validation/gen_test_images.py /tmp/xval_float >/dev/null 2>&1 || true
+$PY "$ROOT"/validation/gen_test_images.py /tmp/xval_float >/dev/null 2>&1 || true
 for img in rgb8.pnm gray8.pnm rgb_big.pnm; do
   [ -f "$img" ] || continue
   for opts in "" "--responsive 1" "--group-size-shift 0"; do
@@ -138,7 +140,7 @@ for img in rgb8.pnm gray8.pnm rgb_big.pnm; do
 done
 
 echo "=== 6. regression: jpeg transcode (djxl 0.12 auto-reconstruction) ==="
-cd /home/z/my-project/work/jxl-zig/src/jpeg/testdata
+cd "$ROOT"/src/jpeg/testdata
 for jpg in baseline_444.jpg progressive_420.jpg gray_baseline.jpg big_444.jpg two_dqt_444.jpg; do
   n=${jpg%.jpg}
   $PORT jpeg-transcode $jpg /tmp/xval_float/j_$n.jxl >/dev/null 2>&1 || { bad "jt enc $jpg"; continue; }
