@@ -794,6 +794,7 @@ fn decodeACGroup(
                     1, // qf is constant 1 for JPEG transcode
                     &st.block_ctx_map,
                     &block,
+                    0, // no progressive value shift
                 );
 
                 // In-place transpose to JPEG order (the decoded block is

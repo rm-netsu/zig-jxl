@@ -231,14 +231,18 @@ pub fn tokenizeCoefficients(
     }
 }
 
-/// Port of `DecodeACVarBlock` for any AC strategy (single pass): the
-/// number of coefficients is `covered_blocks * 64` in the strategy's
-/// layout, the first `covered_blocks` natural-order positions (the LLF)
-/// are not coded, and the nzeros context rows are filled over the whole
-/// covered rectangle. `order` is the strategy's scan order slice,
-/// `ord` its kStrategyOrder bucket, `ctx_offset` the histogram-set
-/// offset (multi-histogram frames), `qf` the varblock's raw quant field
-/// value (top-left position; 1 for the constant JPEG-transcode shape).
+/// Port of `DecodeACVarBlock` for any AC strategy: the number of
+/// coefficients is `covered_blocks * 64` in the strategy's layout, the
+/// first `covered_blocks` natural-order positions (the LLF) are not
+/// coded, and the nzeros context rows are filled over the whole covered
+/// rectangle. `order` is the strategy's scan order slice, `ord` its
+/// kStrategyOrder bucket, `ctx_offset` the histogram-set offset
+/// (multi-histogram frames), `qf` the varblock's raw quant field value
+/// (top-left position; 1 for the constant JPEG-transcode shape).
+/// `shift` is the progressive pass's value shift: the decoded magnitudes
+/// are shifted left and ACCUMULATED into `block` (dec_group.cc
+/// `block[order[k]] += (magnitude ^ sign) << shift`, the
+/// `shift_for_pass` of GetBlockFromBitstream; 0 for single-pass frames).
 pub fn decodeACVarBlock(
     reader: *dec_ans.ANSSymbolReader,
     br: *BitReader,
@@ -258,6 +262,7 @@ pub fn decodeACVarBlock(
     qf: u32,
     block_ctx_map: *const BlockCtxMap,
     block: []i32,
+    shift: u5,
 ) !void {
     const covered_blocks = @as(usize, 1) << @as(u6, @intCast(log2_covered_blocks));
     const size = covered_blocks * kDCTBlockSize;
@@ -312,10 +317,15 @@ pub fn decodeACVarBlock(
             br,
             context_map,
         );
-        // Hand-rolled UnpackSigned (avoids UB on negative shifts).
+        // Hand-rolled UnpackSigned (avoids UB on negative shifts), then
+        // the progressive-pass shift — the shift happens on the unsigned
+        // pattern exactly like libjxl's `(magnitude ^ (neg_sign - 1))
+        // << shift` before the ptrdiff_t cast (wrapping on overflow is
+        // the C++ semantics).
         const magnitude = u_coeff >> 1;
         const neg_sign = (~u_coeff) & 1;
-        const coeff: i32 = @bitCast((magnitude ^ (neg_sign -% 1)));
+        const pattern: u32 = @truncate(magnitude ^ (neg_sign -% 1));
+        const coeff: i32 = @bitCast(std.math.shl(u32, pattern, shift));
         block[order[k]] += coeff;
         prev = @intFromBool(u_coeff != 0);
         nz_remaining -= prev;

@@ -40,7 +40,11 @@ histograms (streaming-API files), the DC extra-precision scaling,
 global-tree-less frames and the all-default frame header —
 **default-effort cjxl lossy files decode** (varblocks + adaptive
 quantization + EPF + patches + noise + upsampling), pixel-exact to
-float noise against djxl. The architecture
+float noise against djxl, **progressive lossy VarDCT both directions**
+(`cjxl -d D -p` / `--progressive_dc` / `--qprogressive_ac` /
+`--progressive_ac`: kDCFrame DC frames incl. the 2-level pyramid,
+kUseDcFrame main frames and multi-pass AC — every `cjxl -d D -p` file
+decodes, and the encoder writes the same shapes). The architecture
 mirrors libjxl's module layout so the remaining features have obvious extension
 points.
 
@@ -95,7 +99,7 @@ src/
 
 ```
 zig build            # library + jxltool
-zig build test       # 278 tests: headers, entropy, modular, roundtrips,
+zig build test       # 327 tests: headers, entropy, modular, roundtrips,
                      # ICC codec, animations, ANS stress, JPEG parse/write,
                      # JPEG transcode (incl. CfL + coeff-order variants,
                      # Lehmer/ order roundtrips), float samples (PFM IO,
@@ -119,6 +123,11 @@ jxltool encode <input.pnm> <output.jxl> [--group-size-shift 0..3]
                                        # a decoder-side-only stage)
                   [--photon-noise ISO] # film-grain noise (cjxl
                                        # --photon_noise_iso) for -d
+                  [-p/--progressive]   # with -d: cjxl -p lossy = DC frame
+                                       # + 3-pass AC
+                  [--progressive-dc 0|1]  # cjxl --progressive_dc (DC frame)
+                  [--progressive-ac]   # cjxl --progressive_ac (3-pass AC)
+                  [--qprogressive-ac]  # cjxl --qprogressive_ac (2-pass AC)
 jxltool encode <input.pfm> <output.jxl> [--float16] [encode options]
 jxltool decode <input.jxl> <output.pnm> [--dump-icc <file.icc>] [--linear]
                                         # --linear: PFM output (lossy frames
@@ -329,12 +338,25 @@ palette options mirror cjxl's `--modular_palette_colors` /
 - Animation restrictions: modular frames with color_transform none,
   upsampling 1, no loop filter, at most one alpha extra
   channel (multi-pass progressive animation frames ARE supported, both
-  directions); VarDCT/lossy animations, kDCFrame progressive files and
+  directions); VarDCT/lossy animations (incl. their DC frames) and
   preview images are rejected (cjxl lossy GIF output uses VarDCT XYB).
-- Progressive mode covers the modular lossless shape (cjxl `-p`: 2-pass
-  qprogressive); the encoder always uses exactly 2 passes (the decoder
-  accepts any), and VarDCT-side progressive (kDCFrame, `--progressive_dc`)
-  is not implemented.
+- **Progressive lossy VarDCT is implemented both directions** (CHANGES.md
+  §47-51): decoding of every `cjxl -d D -p` / `--progressive_dc 1|2` /
+  `--qprogressive_ac` / `--progressive_ac` file — kDCFrame DC frames
+  (the modular innermost shape and the VarDCT frames of the 2-level
+  pyramid, any group size, the 3-pass squeeze shape cjxl's `-p` writes
+  into the DC frame itself), kUseDcFrame main frames (DC from the
+  decoded DC frame, quant_dc zero-filled, no adaptive DC smoothing) and
+  multi-pass AC (per-pass orders/histograms, the shift-accumulate
+  reassembly of both split modes) — plus the encoder side: `-d D -p`
+  writes the cjxl `-p` shape (DC frame + 3-pass AC), `--progressive-dc
+  1` / `--progressive-ac` / `--qprogressive-ac` the individual pieces
+  (the DC frame carries the quantized DC ints with the F16-roundtripped
+  steps as its DequantDC, so progressive DC costs no DC accuracy;
+  measured ≤ 1 LSB vs the single-pass encode). The encoder's DC frame
+  is level-1 only (`--progressive_dc 2` files decode but are not
+  written). Lossless progressive keeps its 2-pass modular shape (the
+  decoder accepts any pass count in both domains).
 - Reference patches (spec §6.10.3) are implemented end-to-end for both
   domains (encoder `--patches -1|0|1`, decoder, animations for the
   modular path; see CHANGES.md §34-36): repeated fragments are coded
@@ -388,16 +410,19 @@ palette options mirror cjxl's `--modular_palette_colors` /
   patches, and two streaming-API multi-histogram files produced with
   `validation/make_streaming.c`).
 - Lossy VarDCT **encoding** (`-d D`) remains the DCT-8 XYB subset: RGB
-  input only (no gray/alpha), single pass, constant quant field
+  input only (no gray/alpha), constant quant field
   (libjxl's `q = 0.79/d` branch — files are valid and
   djxl-decodable, just larger than cjxl's Butteraugli-driven output;
   the varblock search of `enc_ac_strategy.cc` is the not-ported
   piece). The in-loop filters are complete: gaborish, **EPF**
   (`--epf 0..3`) and **noise** (`--photon-noise`) work in both
   directions, and the **VarDCT upsampling** (`--resampling 2|4|8`)
-  uses the same NLEE stages. Remaining decode-side rejections:
-  chroma-subsampled lossy (the pixel path is 444-only), splines,
-  kDCFrame progressive DC and multi-pass lossy.
+  uses the same NLEE stages — as does **progressive lossy** (`-p`,
+  `--progressive-dc 1`, `--progressive-ac`, `--qprogressive-ac`; see
+  above). Remaining decode-side rejections:
+  chroma-subsampled lossy (the pixel path is 444-only) and splines.
+  (Encode-side: level-2 DC frames are not written; `--progressive_dc 2`
+  files decode.)
 - 4-component (CMYK/YCCK) JPEGs and sampling patterns outside the
   444/422/420/440 grid (e.g. 4x1) are rejected — the same files libjxl
   v0.12.0 itself rejects (SetColorTransformFromJpegData /
@@ -405,7 +430,7 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Testing
 
-`zig build test` runs 320 tests: unit tests per module plus image
+`zig build test` runs 327 tests: unit tests per module plus image
 roundtrips (solid/gradient/noise × 8/16-bit × gray/RGB/alpha ×
 single/multi-group), float roundtrips (fp32/fp16, HDR-valued, gray/RGB,
 multi-group, responsive), ANS stress roundtrips (random token streams
@@ -431,7 +456,12 @@ roundtrip with the kNoise flag and grain variance, EPF+resampling+
 noise combos; the epf.zig/noise.zig unit tests: sigma formula,
 passthrough below kMinSigma, edge preservation vs sub-LSB smoothing,
 LUT bit roundtrip, photon model shape, xorshift128+ seeding vector,
-noise input determinism, zero-sum convolve, addNoise).
+noise input determinism, zero-sum convolve, addNoise) and the
+**progressive-lossy round** (the kDCFrame+kUseDcFrame codestream shape,
+the `-p` 3-pass and qprogressive 2-pass header fields, progressive-DC
+and multi-pass roundtrips vs the single-pass encode — bit-exact for
+the AC split, ≤ 3 LSB with the DC frame — and the
+`splitAcCoefficients` split+accumulate unit test over both modes).
 
 External validation (libjxl `cjxl`/`djxl`, see `validation/`): the
 effort ladder and encoder TOC permutations are covered by
@@ -445,10 +475,19 @@ reconstruction both directions), the lossy VarDCT render-pipeline
 round (`xval_lossy_pipeline.sh`: `--epf 0..3`, `--resampling 2|4`,
 `--photon_noise_iso 100..6400` and combinations, both directions on
 four geometries incl. 99x77 and 512x384 multi-group — 48/48 checks,
-max diff <= 1e-5 on linear PFM), and the lossy VarDCT patch round
+max diff <= 1e-5 on linear PFM), the lossy VarDCT patch round
 (`xval_lossy_patches.sh`: port `-d` files decode to within 1.6e-5 of
 djxl on linear PFM, patches shrink text-like images 76-91%, the
-DCT-8-only cjxl subset decodes, default cjxl lossy rejected);
+DCT-8-only cjxl subset decodes, default cjxl lossy rejected), and the
+**progressive-lossy round** (`xval_progressive_lossy.sh`, 85 checks:
+cjxl `-d 0.5..3 -p` / `--progressive_dc 1|2` / `--qprogressive_ac` /
+`--progressive_ac` x photo/edges/odd/16-bit/2200x1600-multi-DC-group,
+with `--epf`/`--resampling`/`--photon_noise_iso`/`--patches`/effort
+combos, all decoded == djxl to float noise; port `-d D -p` /
+`--progressive-dc` / `--progressive-ac` / `--qprogressive-ac` files
+(36 shapes incl. extreme distances and the patches combo) all accepted
+by djxl and decoding identically in both decoders; plain `-d`
+regressions both directions);
 decoder inputs cover the full cjxl `-d 0`
 matrix — efforts 1–9 with transforms and LZ77 enabled for integer samples,
 progressive (`-p`) files at efforts 1–9 and `--group_order=1` center-first

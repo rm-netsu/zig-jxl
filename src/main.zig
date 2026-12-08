@@ -260,6 +260,8 @@ fn encodeCommand(
     var distance: f32 = 0;
     var epf_iters: u32 = 0;
     var photon_noise_iso: f32 = 0;
+    var progressive_dc = false;
+    var progressive_ac: jxl.vardct.lossy.ProgressiveAc = .off;
     var positional: [2][]const u8 = undefined;
     var num_positional: usize = 0;
     var i: usize = 0;
@@ -384,6 +386,16 @@ fn encodeCommand(
                 args[i],
             ) catch return error.InvalidNoiseParams;
             if (photon_noise_iso < 0) return error.InvalidNoiseParams;
+        } else if (std.mem.eql(u8, arg, "--progressive-dc")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const v = std.fmt.parseInt(i32, args[i], 10) catch return error.InvalidProgressiveDc;
+            if (v < 0 or v > 1) return error.InvalidProgressiveDc;
+            progressive_dc = v == 1;
+        } else if (std.mem.eql(u8, arg, "--qprogressive-ac")) {
+            progressive_ac = .qprogressive;
+        } else if (std.mem.eql(u8, arg, "--progressive-ac")) {
+            progressive_ac = .progressive;
         } else if (std.mem.eql(u8, arg, "--icc")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -438,6 +450,8 @@ fn encodeCommand(
         .distance = distance,
         .epf_iters = epf_iters,
         .photon_noise_iso = photon_noise_iso,
+        .progressive_dc = progressive_dc,
+        .progressive_ac = progressive_ac,
     };
 
     if (jxl.pnm.isPfm(input)) {

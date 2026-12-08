@@ -124,24 +124,187 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
     var refs: patches_mod.RefStore = .{ null, null, null, null };
     defer freeRefStore(allocator, &refs);
 
+    // DC-frame store (libjxl PassesDecoderState::SharedStorage::dc_frames):
+    // a kDCFrame of level L writes its decoded output into dc_frames[L-1];
+    // a frame with kUseDcFrame reads its DC from dc_frames[its dc_level].
+    var dc_frames: lossy_mod.DcFrames = .{ null, null, null, null };
+    defer lossy_mod.freeDcFrames(allocator, &dc_frames);
+
     while (true) {
         var frame = frame_mod.FrameHeader.init(allocator);
         defer frame.deinit();
         try frame.read(&metadata, &br);
 
+        // --- kDCFrame (progressive DC) ---
+        // The DC frame decodes at DivCeil(image, 8^dc_level) pixels (the
+        // DC grid of the frame one level up); its output is stored in
+        // XYB (the pipeline's write-to-dc_frames stage sits before the
+        // color conversion) and consumed as DC coefficients by the next
+        // frame's kUseDcFrame (passes_state.cc).
+        if (frame.frame_type == .dc_frame) {
+            if (frame.encoding == .var_dct and metadata.xyb_encoded) {
+                // VarDCT DC frame (progressive_dc >= 2): the level-L-1
+                // frame of the pyramid, itself using the level-L DC
+                // frame below it.
+                if (frame.dc_level < 1 or frame.dc_level > 4) return error.UnsupportedFrameFeatures;
+                const total_shift: u6 = @intCast(3 * frame.dc_level);
+                const dc_w = std.math.divCeil(
+                    usize,
+                    sh.xsizeOf(),
+                    @as(usize, 1) << total_shift,
+                ) catch 1;
+                const dc_h = std.math.divCeil(
+                    usize,
+                    sh.ysizeOf(),
+                    @as(usize, 1) << total_shift,
+                ) catch 1;
+                const fd = stream.FrameDim.initVarDctU(dc_w, dc_h, 0, 0, 1);
+                const num_toc = toc_mod.numTocEntries(fd.num_groups, fd.num_dc_groups, frame.passes.num_passes);
+                var toc = try toc_mod.readTocWithPermutation(allocator, num_toc, &br);
+                defer toc.deinit(allocator);
+                var toc_sizes: []u32 = undefined;
+                var section_starts: []usize = undefined;
+                try toc.logicalLayout(allocator, &toc_sizes, &section_starts);
+                defer allocator.free(toc_sizes);
+                defer allocator.free(section_starts);
+                const total_len = toc.totalSize();
+                const base = br.totalBitsConsumed() / 8;
+                if (base + total_len > codestream.len) return error.NotEnoughBytes;
+                _ = br.skipBits(total_len * 8);
+
+                var img = try lossy_mod.decodeLossyFrame(
+                    allocator,
+                    &metadata,
+                    &frame,
+                    dc_w,
+                    dc_h,
+                    codestream[base .. base + total_len],
+                    section_starts,
+                    toc_sizes,
+                    &refs,
+                    &dc_frames,
+                    true, // keep the XYB planes: they become the DC grid
+                );
+                defer img.deinit();
+                const lv: usize = @intCast(frame.dc_level - 1);
+                if (dc_frames[lv]) |*old| {
+                    for (old.planes) |p| allocator.free(p);
+                }
+                dc_frames[lv] = .{
+                    .planes = img.planes,
+                    .xsize = img.xsize,
+                    .ysize = img.ysize,
+                };
+                img.planes = .{ &.{}, &.{}, &.{} }; // ownership moved
+                continue;
+            }
+            if (frame.encoding != .modular) return error.UnsupportedVarDct;
+            if (!metadata.xyb_encoded) return error.UnsupportedVarDct;
+            if (frame.color_transform != .xyb) return error.UnsupportedColorTransform;
+            if (frame.flags & (frame_mod.Flags.kNoise | frame_mod.Flags.kPatches) != 0) {
+                return error.UnsupportedFrameFeatures;
+            }
+            if (frame.upsampling != 1) return error.UnsupportedFrameFeatures;
+            if (frame.dc_level < 1 or frame.dc_level > 4) return error.UnsupportedFrameFeatures;
+            const total_shift: u6 = @intCast(3 * frame.dc_level);
+            const dc_w = std.math.divCeil(
+                usize,
+                sh.xsizeOf(),
+                @as(usize, 1) << total_shift,
+            ) catch 1;
+            const dc_h = std.math.divCeil(
+                usize,
+                sh.ysizeOf(),
+                @as(usize, 1) << total_shift,
+            ) catch 1;
+
+            const fd = stream.FrameDim.init(dc_w, dc_h, frame.group_size_shift, 1);
+            const num_toc = toc_mod.numTocEntries(fd.num_groups, fd.num_dc_groups, frame.passes.num_passes);
+            var toc = try toc_mod.readTocWithPermutation(allocator, num_toc, &br);
+            defer toc.deinit(allocator);
+            var toc_sizes: []u32 = undefined;
+            var section_starts: []usize = undefined;
+            try toc.logicalLayout(allocator, &toc_sizes, &section_starts);
+            defer allocator.free(toc_sizes);
+            defer allocator.free(section_starts);
+            const total_len = toc.totalSize();
+            const base = br.totalBitsConsumed() / 8;
+            if (base + total_len > codestream.len) return error.NotEnoughBytes;
+            _ = br.skipBits(total_len * 8);
+
+            var dec = FrameDecoder{
+                .allocator = allocator,
+                .metadata = &metadata,
+                .frame = &frame,
+                .fd = fd,
+                .ctd = &ctd,
+                .codestream = codestream[base .. base + total_len],
+                .section_starts = section_starts,
+                .section_sizes = toc_sizes,
+                .xsize = @intCast(dc_w),
+                .ysize = @intCast(dc_h),
+            };
+            defer dec.deinitState();
+            try dec.runChannels();
+
+            // int planes -> XYB float planes of the DC grid
+            // (ModularImageToDecodedRect: XYB modular frames store
+            // [Y, X, B-Y] with factor DCQuants[c], the frame's own
+            // DequantDC values).
+            const img = &dec.full_image;
+            if (img.channels.items.len < 3) return error.UnsupportedFrameFeatures;
+            const ch_w = img.channels.items[0].w;
+            const ch_h = img.channels.items[0].h;
+            var planes: [3][]f32 = .{ &.{}, &.{}, &.{} };
+            var planes_made: usize = 0;
+            errdefer for (planes[0..planes_made]) |p| allocator.free(p);
+            for (0..3) |c| {
+                const p = try allocator.alloc(f32, ch_w * ch_h);
+                planes_made += 1;
+                const c_in: usize = if (c < 2) 1 - c else 2;
+                const ch_in = img.channels.items[c_in];
+                const ch_y = img.channels.items[0];
+                for (0..ch_h) |y| {
+                    for (0..ch_w) |x| {
+                        if (c == 2) {
+                            p[y * ch_w + x] = @mulAdd(
+                                f32,
+                                @floatFromInt(ch_in.row(y)[x] + ch_y.row(y)[x]),
+                                dec.dc_quants[2],
+                                0,
+                            );
+                        } else {
+                            p[y * ch_w + x] = @as(f32, @floatFromInt(ch_in.row(y)[x])) * dec.dc_quants[c];
+                        }
+                    }
+                }
+                planes[c] = p;
+            }
+            const lv: usize = @intCast(frame.dc_level - 1);
+            if (dc_frames[lv]) |*old| {
+                for (old.planes) |p| allocator.free(p);
+            }
+            dc_frames[lv] = .{ .planes = planes, .xsize = ch_w, .ysize = ch_h };
+            planes_made = 0; // ownership moved into the store
+            continue;
+        }
+
         if (frame.encoding == .var_dct) {
-            // Lossy VarDCT still (the XYB patch subset; see
-            // vardct/lossy.zig). The frame must be the last one; patch
-            // reference frames ahead of it were decoded above.
+            // Lossy VarDCT (the XYB patch subset; see vardct/lossy.zig),
+            // optionally progressive: multi-pass AC and/or kUseDcFrame
+            // (the DC frame decoded above). The frame must be the last
+            // one; patch reference and DC frames ahead of it were decoded
+            // above.
             if (frame.frame_type != .regular) return error.UnsupportedFrameFeatures;
             if (!frame.is_last) return error.UnsupportedFrameFeatures;
             if (!metadata.xyb_encoded) return error.UnsupportedVarDct;
             if (frame.custom_size_or_origin) return error.UnsupportedFrameFeatures;
 
             // The VarDCT frame is coded at DivCeil(size, upsampling);
-            // the TOC geometry follows the coded grid.
+            // the TOC geometry follows the coded grid (one section per
+            // pass for progressive-AC frames).
             const fd = stream.FrameDim.initVarDctU(sh.xsizeOf(), sh.ysizeOf(), 0, 0, frame.upsampling);
-            const num_toc = toc_mod.numTocEntries(fd.num_groups, fd.num_dc_groups, 1);
+            const num_toc = toc_mod.numTocEntries(fd.num_groups, fd.num_dc_groups, frame.passes.num_passes);
             var toc = try toc_mod.readTocWithPermutation(allocator, num_toc, &br);
             defer toc.deinit(allocator);
             var toc_sizes: []u32 = undefined;
@@ -163,6 +326,8 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
                 section_starts,
                 toc_sizes,
                 &refs,
+                &dc_frames,
+                false,
             );
             defer img.deinit();
             const out = try lossyToDecodedImage(allocator, &metadata, &img, options.prefer_linear_float);
@@ -183,10 +348,9 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
                 return error.UnsupportedColorTransform;
             }
         }
-        // (kNoise/kSplines/kUseDcFrame flag bits are rejected by read();
-        //  frame_type dc_frame carries the flag bit, so only the type
-        //  check remains here.)
-        if (frame.frame_type == .dc_frame) return error.UnsupportedFrameFeatures;
+        // (kSplines is rejected by read(); kUseDcFrame only appears on
+        //  VarDCT frames and dc_frame frames were handled above.)
+        if (frame.flags & frame_mod.Flags.kUseDcFrame != 0) return error.UnsupportedFrameFeatures;
 
         if (frame.frame_type == .reference_only) {
             // Patch (or other) reference frame: decode, store planes into

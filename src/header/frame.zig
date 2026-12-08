@@ -505,13 +505,14 @@ pub const FrameHeader = struct {
         // kPatches is decoded (the patch dictionary travels in the DC
         // global section; the still/animation decoders read it) and
         // kNoise is decoded by the VarDCT path (the noise LUT rides the
-        // DC global section); splines and DC frames remain unsupported.
+        // DC global section); kUseDcFrame is decoded by the VarDCT path
+        // (the DC comes from a previously decoded kDCFrame, passes_state
+        // `shared->dc = &dc_frames[dc_level]`); splines remain
+        // unsupported.
         // (Noise in *modular* frames stays rejected: libjxl's own encoder
         // never writes it and the port's modular pipeline has no noise
         // stage.)
-        if (self.flags & Flags.kSplines != 0 or
-            self.flags & Flags.kUseDcFrame != 0)
-        {
+        if (self.flags & Flags.kSplines != 0) {
             return error.UnsupportedFrameFeatures;
         }
 

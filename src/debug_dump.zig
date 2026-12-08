@@ -269,9 +269,26 @@ fn dumpFrames(
         var frame = jxl.header.frame.FrameHeader.init(allocator);
         defer frame.deinit();
         try frame.read(metadata, br);
+        // A kDCFrame decodes at DivCeil(image, 8^dc_level) pixels — its
+        // own TOC geometry (ToFrameDimensions).
+        var fx = sh.xsizeOf();
+        var fy = sh.ysizeOf();
+        if (frame.frame_type == .dc_frame) {
+            const total_shift: u6 = @intCast(3 * frame.dc_level);
+            fx = @intCast(std.math.divCeil(
+                usize,
+                fx,
+                @as(usize, 1) << total_shift,
+            ) catch 1);
+            fy = @intCast(std.math.divCeil(
+                usize,
+                fy,
+                @as(usize, 1) << total_shift,
+            ) catch 1);
+        }
         const fd = jxl.modular.stream.FrameDim.init(
-            sh.xsizeOf(),
-            sh.ysizeOf(),
+            fx,
+            fy,
             frame.group_size_shift,
             1,
         );
@@ -280,12 +297,14 @@ fn dumpFrames(
             fd.num_dc_groups,
             frame.passes.num_passes,
         );
-        const toc_sizes = try jxl.header.toc.readToc(
+        // TOC permutations (cjxl --group_order=1 / -p) are valid frames.
+        var toc = try jxl.header.toc.readTocWithPermutation(
             allocator,
             num_toc,
             br,
         );
-        defer allocator.free(toc_sizes);
+        defer toc.deinit(allocator);
+        const toc_sizes = toc.sizes;
         var total: usize = 0;
         for (toc_sizes) |s| total += s;
         const base = br.totalBitsConsumed() / 8;

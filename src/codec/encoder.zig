@@ -150,6 +150,14 @@ pub const EncodeOptions = struct {
     /// cjxl `--photon_noise_iso` for the lossy path: film-grain noise
     /// synthesis (0 = off).
     photon_noise_iso: f32 = 0,
+    /// cjxl `--progressive_dc 1` for the lossy path: a kDCFrame carrying
+    /// the quantized DC precedes the main frame. `progressive` (-p)
+    /// implies it.
+    progressive_dc: bool = false,
+    /// cjxl `--progressive_ac` / `--qprogressive_ac` for the lossy path:
+    /// multi-pass AC. `progressive` (-p) implies `.progressive` (the
+    /// `progressive_passes_dc_vlf_lf_full_ac` mode).
+    progressive_ac: lossy_mod.ProgressiveAc = .off,
 };
 
 /// libjxl SpeedTier (enum value = 10 - cjxl effort).
@@ -1257,7 +1265,24 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
     var data = try lossy_mod.buildFrameData(allocator, &xyb, coded_w, coded_h, opts.distance);
     defer data.deinit();
 
-    // 4. Codestream: headers, reference frame, main frame.
+    // 3b. The progressive-DC frame (cjxl --progressive_dc 1 / -p): a
+    // kDCFrame of level 1 carrying the quantized DC values as a modular
+    // XYB frame at 1/8 resolution, its DequantDC holding the DC dequant
+    // steps — exactly the values a decoder re-derives from it
+    // (dc_frames[0] of passes_state.cc).
+    var dc_frame_bytes: ?[]u8 = null;
+    defer if (dc_frame_bytes) |b| allocator.free(b);
+    const wants_progressive_dc = opts.progressive_dc or opts.progressive;
+    if (wants_progressive_dc) {
+        var dw = BitWriter.init(allocator);
+        errdefer dw.deinit();
+        try writeDcFrameXyb(allocator, &data, pixels.bitdepth, &dw);
+        dw.zeroPadToByte();
+        dc_frame_bytes = try dw.takeBytes();
+        dw.deinit();
+    }
+
+    // 4. Codestream: headers, reference frames, DC frame, main frame.
     try lossy_mod.encodeLossyFrame(
         allocator,
         &data,
@@ -1265,6 +1290,7 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
         ysize,
         pixels.bitdepth,
         phase.ref_frame,
+        dc_frame_bytes,
         if (phase.found) &phase.pd else null,
         .{
             .distance = opts.distance,
@@ -1274,9 +1300,107 @@ pub fn encodeLossy(allocator: Allocator, pixels: *const PixelBuffer, opts: Encod
             .epf_iters = opts.epf_iters,
             .photon_noise_iso = opts.photon_noise_iso,
             .resampling = opts.resampling,
+            .progressive_dc = wants_progressive_dc,
+            .progressive_ac = if (opts.progressive and opts.progressive_ac == .off)
+                .progressive
+            else
+                opts.progressive_ac,
         },
         writer,
     );
+}
+
+/// Encodes the quantized DC grid of a lossy frame as the level-1
+/// `kDCFrame` of a progressive-DC codestream (enc_cache.cc
+/// InitializePassesEncoder's DC-frame branch, the modular shape): a
+/// modular XYB frame at `xsize_blocks x ysize_blocks` whose [Y, X, B-Y]
+/// planes carry the DC quantization integers, with the DC dequant steps
+/// as its custom DequantDC — so every decoder reconstructs exactly
+/// `{X = qx*stepX, Y = qy*stepY, B = qb*stepB}` from it. The frame is
+/// never last, carries no reference/blending/animation fields (kDCFrame
+/// header shape) and no loop filter (libjxl's DC-frame cparams force
+/// gaborish/epf off).
+fn writeDcFrameXyb(
+    allocator: Allocator,
+    data: *const lossy_mod.LossyFrameData,
+    bitdepth: u8,
+    writer: *BitWriter,
+) anyerror!void {
+    const fd = &data.fd;
+    const w = fd.xsize_blocks;
+    const h = fd.ysize_blocks;
+
+    // Modular XYB planes [Y, X, B-Y] ("XYB is encoded as YX(B-Y)",
+    // enc_modular.cc / ModularImageToDecodedRect: X from ch1, Y from ch0,
+    // B from (ch2 + ch0)).
+    const planes = try allocator.alloc([]i32, 3);
+    defer allocator.free(planes);
+    // (The FrameEncoder copies these into its channels; always free here.)
+    var made: usize = 0;
+    errdefer for (planes[0..made]) |p| allocator.free(p);
+    defer for (planes[0..made]) |p| allocator.free(p);
+    for (0..3) |c| {
+        planes[c] = try allocator.alloc(i32, w * h);
+        made += 1;
+    }
+    @memcpy(planes[0], data.dc[1][0 .. w * h]); // Y quant ints
+    @memcpy(planes[1], data.dc[0][0 .. w * h]); // X quant ints
+    for (0..w * h) |i| {
+        planes[2][i] = data.dc[2][i] - data.dc[1][i]; // B - Y
+    }
+
+    // The DC dequant steps, round-tripped through the F16 grid the DC
+    // frame's DequantDC serializes (F16(step*128)/128), so the values a
+    // decoder reconstructs match this encoder's grid definition exactly
+    // (libjxl DequantMatricesSetCustomDC's round trip).
+    var dc_quant: [3]f32 = undefined;
+    for (0..3) |c| {
+        var v = data.quantizer.dcStep(c);
+        var w16 = bit_io.BitWriter.init(allocator);
+        defer w16.deinit();
+        try fields_ext.writeF16(v * 128.0, &w16);
+        var br = bit_io.BitReader.init(w16.getSpan());
+        v = (try fields_ext.readF16(&br)) * (1.0 / 128.0);
+        if (v < 1.0 / 65536.0) return error.InvalidDCQuant;
+        dc_quant[c] = v;
+    }
+
+    var ropts = EncodeOptions{};
+    ropts.responsive = false;
+    ropts.progressive = false;
+    ropts.resampling = 1;
+    ropts.ec_resampling = 1;
+    ropts.patches = .off;
+    ropts.group_size_shift = 0; // cjxl's DC frames use the smallest groups
+
+    const planes_const = try allocator.alloc([]const i32, 3);
+    defer allocator.free(planes_const);
+    for (0..3) |c| planes_const[c] = planes[c];
+    const mp = ModularPlanes{
+        .planes = planes_const,
+        .xsize = w,
+        .ysize = h,
+        .gray = false,
+        .num_extra = 0,
+        .bitdepth = bitdepth,
+    };
+    var rfe = FrameEncoder.init(allocator, .{ .planes = &mp }, ropts);
+    defer rfe.deinit();
+    rfe.force_xyb_metadata = true;
+    rfe.custom_dequant_dc = dc_quant;
+    try prepareFrame(&rfe, null);
+
+    rfe.frame.flags = 0;
+    rfe.frame.frame_type = .dc_frame;
+    rfe.frame.dc_level = 1;
+    rfe.frame.is_last = false; // (not serialized for kDCFrame)
+    rfe.frame.save_before_color_transform = true; // (forced, not serialized)
+    rfe.frame.custom_size_or_origin = false;
+    rfe.frame.upsampling = 1;
+    rfe.frame.passes = .{};
+    rfe.frame.loop_filter = .{ .gab = false, .epf_iters = 0 };
+
+    try writeFrame(&rfe, writer, null);
 }
 
 /// Encodes the XYB patch reference image as its own codestream frame: a

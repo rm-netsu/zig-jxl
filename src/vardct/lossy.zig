@@ -92,6 +92,21 @@ pub const Error = error{
     OutOfMemory,
 } || anyerror;
 
+/// cjxl `--progressive_ac` / `--qprogressive_ac` (libjxl
+/// `SetProgressiveMode`'s two modes): how the AC coefficients are split
+/// over multiple passes (enc_progressive_split.cc).
+pub const ProgressiveAc = enum {
+    off,
+    /// `progressive_passes_dc_vlf_lf_full_ac`: 3 passes, the 2x2 / 3x3 /
+    /// full coefficient corners of every 8x8 block, no value shift —
+    /// the mode `cjxl -p` uses for lossy input.
+    progressive,
+    /// `progressive_passes_dc_quant_ac_full_ac`: 2 passes over all
+    /// coefficients, pass 0 halved (shift 1) and pass 1 the residual
+    /// bits — the mode `cjxl --qprogressive_ac` uses.
+    qprogressive,
+};
+
 /// Encoder options of the lossy path.
 pub const LossyEncodeOptions = struct {
     /// cjxl `-d`: the Butteraugli distance (0.1 .. ~25; must be > 0).
@@ -113,6 +128,13 @@ pub const LossyEncodeOptions = struct {
     /// box-downsampled (linear space) and the frame coded at
     /// `DivCeil(size, factor)` with the NLEE upsampling factor.
     resampling: u32 = 1,
+    /// cjxl `--progressive_ac` / `--qprogressive_ac`.
+    progressive_ac: ProgressiveAc = .off,
+    /// cjxl `--progressive_dc 1` / `-p` (which implies it): a kDCFrame
+    /// carrying the quantized DC precedes the main frame, whose header
+    /// then carries kUseDcFrame and whose DC groups hold no VarDCTDC
+    /// streams (the DC comes from the decoded DC frame).
+    progressive_dc: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -575,8 +597,12 @@ fn toAnsTokens(
 }
 
 /// Writes the complete lossy codestream: headers, the byte-aligned patch
-/// reference frame bytes (already encoded by the caller), and the main
-/// VarDCT frame. `patch_phase` null = no patches.
+/// reference frame bytes and DC frame bytes (already encoded by the
+/// caller), and the main VarDCT frame. `pd` null = no patches. With
+/// `opts.progressive_dc` the caller must pass the encoded level-1 DC
+/// frame in `dc_frame_bytes` (the main frame then carries kUseDcFrame
+/// and its DC groups hold no VarDCTDC streams); with
+/// `opts.progressive_ac` the AC coefficients are split over passes.
 pub fn encodeLossyFrame(
     allocator: Allocator,
     data: *LossyFrameData,
@@ -584,11 +610,35 @@ pub fn encodeLossyFrame(
     ysize: usize,
     bitdepth: u8,
     ref_frame_bytes: ?[]const u8,
+    dc_frame_bytes: ?[]const u8,
     pd: ?*const patches_mod.PatchDictionary,
     opts: LossyEncodeOptions,
     writer: *BitWriter,
 ) !void {
     const fd = &data.fd;
+    // Progressive AC split (enc_progressive_split.cc): pass count and
+    // the (num_coefficients, shift) definitions of the selected mode.
+    var pass_nc: [4]usize = .{ 8, 8, 8, 8 };
+    var pass_shift: [4]usize = .{ 0, 0, 0, 0 };
+    const num_passes: usize = switch (opts.progressive_ac) {
+        .off => 1,
+        .progressive => blk: {
+            pass_nc = .{ 2, 3, 8, 8 };
+            pass_shift = .{ 0, 0, 0, 0 };
+            break :blk 3;
+        },
+        .qprogressive => blk: {
+            pass_nc = .{ 8, 8, 8, 8 };
+            pass_shift = .{ 1, 0, 0, 0 };
+            break :blk 2;
+        },
+    };
+    if (opts.progressive_dc and dc_frame_bytes == null) {
+        return error.InvalidDcFrame;
+    }
+    if (!opts.progressive_dc and dc_frame_bytes != null) {
+        return error.InvalidDcFrame;
+    }
 
     // --- Headers ---
     writer.write(8, 0xFF);
@@ -610,6 +660,9 @@ pub fn encodeLossyFrame(
     if (ref_frame_bytes) |bytes| {
         for (bytes) |b| writer.write(8, b);
     }
+    if (dc_frame_bytes) |bytes| {
+        for (bytes) |b| writer.write(8, b);
+    }
 
     // --- Frame header ---
     var frame = FrameHeader.init(allocator);
@@ -621,10 +674,40 @@ pub fn encodeLossyFrame(
     if (opts.photon_noise_iso > 0) {
         frame.flags |= frame_mod.Flags.kNoise;
     }
+    if (opts.progressive_dc) {
+        // The DC comes from the DC frame (enc_cache.cc
+        // FrameFlagsFromParams: progressive_dc > 0 sets kUseDcFrame).
+        frame.flags |= frame_mod.Flags.kUseDcFrame;
+    }
     frame.is_last = true;
     frame.upsampling = opts.resampling;
     frame.x_qm_scale = 2;
     frame.b_qm_scale = 2;
+    // Progressive AC passes (enc_progressive_split.h InitPasses): the
+    // shifts and the (downsample, last_pass) downsampling brackets of
+    // the mode (libjxl SetProgressiveMode).
+    if (num_passes > 1) {
+        frame.passes.num_passes = @intCast(num_passes);
+        for (0..num_passes - 1) |p| {
+            frame.passes.shift[p] = @intCast(pass_shift[p]);
+        }
+        frame.passes.shift[num_passes - 1] = 0;
+        switch (opts.progressive_ac) {
+            .progressive => {
+                frame.passes.num_downsample = 2;
+                frame.passes.downsample[0] = 4;
+                frame.passes.downsample[1] = 2;
+                frame.passes.last_pass[0] = 0;
+                frame.passes.last_pass[1] = 1;
+            },
+            .qprogressive => {
+                frame.passes.num_downsample = 1;
+                frame.passes.downsample[0] = 2;
+                frame.passes.last_pass[0] = 0;
+            },
+            .off => unreachable,
+        }
+    }
     frame.loop_filter = .{
         .gab = true,
         .epf_iters = opts.epf_iters,
@@ -632,37 +715,40 @@ pub fn encodeLossyFrame(
     };
     try frame.write(&metadata, writer);
 
-    // --- Modular stream images: VarDCTDC, ACMetadata, RAW quant table ---
+    // --- Modular stream images: VarDCTDC (unless the DC rides a DC
+    // frame), ACMetadata, RAW quant table ---
     var entries: std.ArrayList(StreamEntry) = .empty;
     defer {
         for (entries.items) |*e| e.image.deinit();
         entries.deinit(allocator);
     }
 
-    for (0..fd.num_dc_groups) |g| {
-        const r = fd.dcGroupRect(g);
-        var img = Image.create(allocator);
-        errdefer img.deinit();
-        for ([3]usize{ 1, 0, 2 }) |c| {
-            var ch = try Channel.create(
-                allocator,
-                r.xsize,
-                r.ysize,
-                0,
-                0,
-            );
-            for (0..r.ysize) |y| {
-                for (0..r.xsize) |x| {
-                    ch.row(y)[x] = data.dc[c][(r.y0 + y) * fd.xsize_blocks + r.x0 + x];
+    if (!opts.progressive_dc) {
+        for (0..fd.num_dc_groups) |g| {
+            const r = fd.dcGroupRect(g);
+            var img = Image.create(allocator);
+            errdefer img.deinit();
+            for ([3]usize{ 1, 0, 2 }) |c| {
+                var ch = try Channel.create(
+                    allocator,
+                    r.xsize,
+                    r.ysize,
+                    0,
+                    0,
+                );
+                for (0..r.ysize) |y| {
+                    for (0..r.xsize) |x| {
+                        ch.row(y)[x] = data.dc[c][(r.y0 + y) * fd.xsize_blocks + r.x0 + x];
+                    }
                 }
+                try img.channels.append(allocator, ch);
             }
-            try img.channels.append(allocator, ch);
+            const sid = ModularStreamId.varDCTDC(g).id(fd);
+            try entries.append(
+                allocator,
+                .{ .image = img, .sid = sid },
+            );
         }
-        const sid = ModularStreamId.varDCTDC(g).id(fd);
-        try entries.append(
-            allocator,
-            .{ .image = img, .sid = sid },
-        );
     }
 
     {
@@ -804,13 +890,20 @@ pub fn encodeLossyFrame(
         );
     }
 
-    // --- AC tokens per group ---
+    // --- AC tokens per (pass, group) ---
+    // Progressive AC splits every 8x8 block's quantized coefficients over
+    // the passes (enc_progressive_split.cc SplitACCoefficients: pass p
+    // covers the top-left pass_nc[p] x pass_nc[p] coefficient corner not
+    // already covered by an earlier pass, its values right-shifted by
+    // pass_shift[p] with round-toward-zero; the next pass codes the
+    // discarded low bits as the residual). Single-pass frames skip the
+    // split entirely.
     var ac_tokens: std.ArrayList(std.ArrayList(Token)) = .empty;
     defer {
         for (ac_tokens.items) |*list| list.deinit(allocator);
         ac_tokens.deinit(allocator);
     }
-    try ac_tokens.resize(allocator, fd.num_groups);
+    try ac_tokens.resize(allocator, num_passes * fd.num_groups);
     for (ac_tokens.items) |*list| list.* = .empty;
 
     var orders: [3][64]u32 = .{
@@ -843,18 +936,61 @@ pub fn encodeLossyFrame(
             orders[1][0..],
             orders[2][0..],
         };
-        var cache = try ac_coefficient.GroupCoeffCache.init(
-            allocator,
-        );
-        defer cache.deinit();
-        const coeffs = ac_coefficient.GroupCoefficients{
-            .planes = .{ data.ac[0], data.ac[1], data.ac[2] },
-            .widths = .{
-                fd.xsize_blocks,
-                fd.xsize_blocks,
-                fd.xsize_blocks,
-            },
+        var caches = try allocator.alloc(ac_coefficient.GroupCoeffCache, num_passes);
+        var caches_init: usize = 0;
+        defer {
+            for (caches[0..caches_init]) |*ch| ch.deinit();
+            allocator.free(caches);
+        }
+        for (0..num_passes) |p| {
+            caches[p] = try ac_coefficient.GroupCoeffCache.init(
+                allocator,
+            );
+            caches_init += 1;
+        }
+        // Per-pass coefficient planes (split copies); single-pass uses
+        // data.ac directly. `planes_made` counts owned allocations in
+        // scan order (pass 0's slots start out as the borrowed data.ac
+        // planes and are replaced by owned copies inside the loop).
+        var pass_planes: [4][3][]i32 = .{
+            .{ data.ac[0], data.ac[1], data.ac[2] },
+            .{ &.{}, &.{}, &.{} },
+            .{ &.{}, &.{}, &.{} },
+            .{ &.{}, &.{}, &.{} },
         };
+        var planes_made: usize = 0;
+        errdefer {
+            var i: usize = 0;
+            while (i < planes_made) : (i += 1) {
+                allocator.free(pass_planes[i / 3][i % 3]);
+            }
+        }
+        var pass_planes_owned = false;
+        defer if (pass_planes_owned) for (pass_planes[0..num_passes]) |*pl| {
+            for (pl) |p_| allocator.free(p_);
+        };
+        if (num_passes > 1) {
+            for (0..num_passes) |p| {
+                for (0..3) |c| {
+                    pass_planes[p][c] = try allocator.alloc(
+                        i32,
+                        fd.xsize_blocks * fd.ysize_blocks * 64,
+                    );
+                    planes_made += 1;
+                    @memset(pass_planes[p][c], 0);
+                }
+            }
+            pass_planes_owned = true;
+            try splitAcCoefficients(
+                &data.ac,
+                fd.xsize_blocks,
+                fd.ysize_blocks,
+                &pass_nc,
+                &pass_shift,
+                num_passes,
+                &pass_planes,
+            );
+        }
         const qdc = ac_coefficient.QdcImage{
             .data = data.quant_dc,
             .stride = fd.xsize_blocks,
@@ -862,25 +998,35 @@ pub fn encodeLossyFrame(
         var bcm = block_context.BlockCtxMap.init(allocator);
         defer bcm.deinit();
         try bcm.setDefault();
-        for (0..fd.num_groups) |g| {
-            const rect = fd.blockGroupRect(g);
-            try ac_coefficient.tokenizeCoefficients(
-                allocator,
-                order_slices,
-                .{
-                    .x0 = rect.x0,
-                    .y0 = rect.y0,
-                    .xsize = rect.xsize,
-                    .ysize = rect.ysize,
+        for (0..num_passes) |p| {
+            const coeffs = ac_coefficient.GroupCoefficients{
+                .planes = .{ pass_planes[p][0], pass_planes[p][1], pass_planes[p][2] },
+                .widths = .{
+                    fd.xsize_blocks,
+                    fd.xsize_blocks,
+                    fd.xsize_blocks,
                 },
-                &coeffs,
-                .{ 0, 0, 0 },
-                .{ 0, 0, 0 },
-                &cache,
-                &qdc,
-                &bcm,
-                &ac_tokens.items[g],
-            );
+            };
+            for (0..fd.num_groups) |g| {
+                const rect = fd.blockGroupRect(g);
+                try ac_coefficient.tokenizeCoefficients(
+                    allocator,
+                    order_slices,
+                    .{
+                        .x0 = rect.x0,
+                        .y0 = rect.y0,
+                        .xsize = rect.xsize,
+                        .ysize = rect.ysize,
+                    },
+                    &coeffs,
+                    .{ 0, 0, 0 },
+                    .{ 0, 0, 0 },
+                    &caches[p],
+                    &qdc,
+                    &bcm,
+                    &ac_tokens.items[p * fd.num_groups + g],
+                );
+            }
         }
     }
 
@@ -903,7 +1049,7 @@ pub fn encodeLossyFrame(
     const num_toc_entries = toc_mod.numTocEntries(
         fd.num_groups,
         fd.num_dc_groups,
-        1,
+        num_passes,
     );
     const single_section = num_toc_entries == 1;
     var sections: std.ArrayList(BitWriter) = .empty;
@@ -945,10 +1091,17 @@ pub fn encodeLossyFrame(
         allocator,
     );
     defer stream_code.deinit();
-    var ac_code = enc_ans.EntropyEncodingData.init(
-        allocator,
+    // One AC entropy code per pass (the AC global writes a used_orders +
+    // orders + histogram-set group per pass).
+    var ac_codes = try allocator.alloc(
+        enc_ans.EntropyEncodingData,
+        num_passes,
     );
-    defer ac_code.deinit();
+    for (ac_codes) |*c| c.* = enc_ans.EntropyEncodingData.init(allocator);
+    defer {
+        for (ac_codes) |*c| c.deinit();
+        allocator.free(ac_codes);
+    }
 
     // DC global section.
     {
@@ -1038,11 +1191,13 @@ pub fn encodeLossyFrame(
             all_tokens.items,
             &stream_code,
             g,
+            opts.progressive_dc,
         );
     }
 
-    // AC global section: dequant matrices, num_histograms, orders and the
-    // shared AC histograms (ac_code comes back for the group sections).
+    // AC global section: dequant matrices, num_histograms, and one
+    // orders + histogram-set group per pass (ac_codes come back for the
+    // group sections).
     {
         const sec = if (single_section)
             &sections.items[0]
@@ -1058,31 +1213,35 @@ pub fn encodeLossyFrame(
             &histogram_params,
             used_orders,
             &orders,
+            num_passes,
             ac_tokens_ans.items,
-            &ac_code,
+            ac_codes,
         );
     }
 
-    // AC group sections.
-    for (0..fd.num_groups) |g| {
-        const acw = if (single_section)
-            &sections.items[0]
-        else
-            &sections.items[
-                toc_mod.acGroupIndex(
-                    0,
-                    g,
-                    fd.num_groups,
-                    fd.num_dc_groups,
-                )
-            ];
-        _ = try stream.writeTokens(
-            allocator,
-            ac_tokens_ans.items[g].items,
-            &ac_code,
-            0,
-            acw,
-        );
+    // AC group sections: one per (pass, group), each with its pass's
+    // entropy code (toc acGroupIndex(pass, group)).
+    for (0..num_passes) |p| {
+        for (0..fd.num_groups) |g| {
+            const acw = if (single_section)
+                &sections.items[0]
+            else
+                &sections.items[
+                    toc_mod.acGroupIndex(
+                        p,
+                        g,
+                        fd.num_groups,
+                        fd.num_dc_groups,
+                    )
+                ];
+            _ = try stream.writeTokens(
+                allocator,
+                ac_tokens_ans.items[p * fd.num_groups + g].items,
+                &ac_codes[p],
+                0,
+                acw,
+            );
+        }
     }
 
     for (sections.items) |*sw| {
@@ -1124,6 +1283,63 @@ fn writeCflDCZero(writer: *BitWriter) void {
     writer.write(8, 128); // ytob_dc = 0
 }
 
+/// `shift_right_round0` of enc_progressive_split.cc: arithmetic shift
+/// with round-toward-zero on negatives.
+fn shiftRightRound0(v: i32, shift: u5) i32 {
+    if (v >= 0) return v >> shift;
+    const add: i32 = (@as(i32, 1) << shift) - 1;
+    return (v + add) >> shift;
+}
+
+/// Port of `ProgressiveSplitter::SplitACCoefficients` specialized to
+/// single 8x8 blocks (the port's lossy encoder is DCT-8-only): pass p
+/// carries the top-left `nc[p] x nc[p]` coefficient corner (minus the
+/// corners of earlier passes), right-shifted by `shift[p]`; the next
+/// pass codes the residual `v - (coarse << shift)` of the positions the
+/// previous shift discarded.
+pub fn splitAcCoefficients(
+    ac: *const [3][]i32,
+    xsize_blocks: usize,
+    ysize_blocks: usize,
+    nc: []const usize,
+    shifts: []const usize,
+    num_passes: usize,
+    out: *[4][3][]i32,
+) !void {
+    for (0..num_passes) |p| {
+        for (0..3) |c| {
+            @memset(out[p][c], 0);
+        }
+    }
+    const n_blocks = xsize_blocks * ysize_blocks;
+    var n_done: usize = 1; // ncoeffs_all_done_from_earlier_passes
+    var prev_shift: usize = 0;
+    for (0..num_passes) |p| {
+        const n = nc[p];
+        const s: u5 = @intCast(shifts[p]);
+        for (0..n_blocks) |b| {
+            const base = b * 64;
+            for (0..n) |y| {
+                for (0..n) |x| {
+                    const pos = y * 8 + x;
+                    if (x < n_done and y < n_done) continue;
+                    for (0..3) |c| {
+                        var v = ac[c][base + pos];
+                        if (prev_shift != 0) {
+                            const ps: u5 = @intCast(prev_shift);
+                            const prev_v = shiftRightRound0(v, ps) << ps;
+                            v -= prev_v;
+                        }
+                        out[p][c][base + pos] = shiftRightRound0(v, s);
+                    }
+                }
+            }
+        }
+        if (shifts[p] == 0) n_done = n;
+        prev_shift = shifts[p];
+    }
+}
+
 fn writeDCGroupSection(
     allocator: Allocator,
     writer: *BitWriter,
@@ -1132,20 +1348,28 @@ fn writeDCGroupSection(
     tokens: []const std.ArrayList(ANSToken),
     code: *const enc_ans.EntropyEncodingData,
     g: usize,
+    uses_dc_frame: bool,
 ) !void {
-    writer.write(2, 0); // extra_dc_precision
+    // With kUseDcFrame the DC group carries no VarDCTDC payload at all:
+    // dec_frame.cc ProcessDCGroup skips DecodeVarDCTDC (the 2-bit
+    // extra_precision is inside it), the ModularDC stream is empty (zero
+    // bits), and the section starts directly with the ACMetadata count.
+    if (!uses_dc_frame) {
+        writer.write(2, 0); // extra_dc_precision
 
-    const vdc_sid = ModularStreamId.varDCTDC(g).id(fd);
-    const meta_sid = ModularStreamId.acMetadata(g).id(fd);
-    for (entries) |*e| {
-        if (e.sid != vdc_sid) continue;
-        try writeModularStream(
-            allocator,
-            writer,
-            tokens[e.sid].items,
-            code,
-        );
+        const vdc_sid = ModularStreamId.varDCTDC(g).id(fd);
+        for (entries) |*e| {
+            if (e.sid != vdc_sid) continue;
+            try writeModularStream(
+                allocator,
+                writer,
+                tokens[e.sid].items,
+                code,
+            );
+        }
     }
+
+    const meta_sid = ModularStreamId.acMetadata(g).id(fd);
 
     const r = fd.dcGroupRect(g);
     const nb_bits = ceilLog2Nonzero(r.xsize * r.ysize);
@@ -1184,9 +1408,12 @@ fn writeModularStream(
 }
 
 /// Writes the AC global section: DequantMatrices (RAW table 0 + library
-/// rest), num_histograms, coefficient orders and the shared AC
-/// histograms. `ac_code` (caller-owned) receives the entropy code the AC
-/// group sections must use.
+/// rest), num_histograms, then one used_orders + coefficient-orders +
+/// histogram-set group per pass (dec_frame.cc ProcessACGlobal reads them
+/// in a `num_passes` loop). `ac_codes` (caller-owned, one per pass)
+/// receives the entropy codes the AC group sections of each pass must
+/// use; `ac_tokens_ans` holds `num_passes * num_groups` streams, pass p's
+/// groups at `[p * num_groups ..]`.
 fn writeAcGlobalSection(
     allocator: Allocator,
     writer: *BitWriter,
@@ -1197,8 +1424,9 @@ fn writeAcGlobalSection(
     histogram_params: *const enc_ans.HistogramParams,
     used_orders: u32,
     orders: *const [3][64]u32,
+    num_passes: usize,
     ac_tokens_ans: []std.ArrayList(ANSToken),
-    ac_code: *enc_ans.EntropyEncodingData,
+    ac_codes: []enc_ans.EntropyEncodingData,
 ) !void {
     writer.write(1, 0); // DequantMatrices not all default
     const qt_sid = ModularStreamId.quantTable(0).id(fd);
@@ -1226,29 +1454,30 @@ fn writeAcGlobalSection(
     if (num_histo_bits != 0) {
         writer.write(@intCast(num_histo_bits), 0); // num_histograms - 1
     }
-    try U32Coder.write(
-        coeff_order_mod.kOrderEnc,
-        used_orders,
-        writer,
-    );
-    try coeff_order_mod.encodeCoeffOrders(
-        allocator,
-        used_orders,
-        orders,
-        writer,
-    );
-
     var bcm = block_context.BlockCtxMap.init(allocator);
     defer bcm.deinit();
     try bcm.setDefault();
-    _ = try stream.buildHistograms(
-        allocator,
-        histogram_params,
-        bcm.numACContexts(),
-        ac_tokens_ans,
-        ac_code,
-        writer,
-    );
+    for (0..num_passes) |p| {
+        try U32Coder.write(
+            coeff_order_mod.kOrderEnc,
+            used_orders,
+            writer,
+        );
+        try coeff_order_mod.encodeCoeffOrders(
+            allocator,
+            used_orders,
+            orders,
+            writer,
+        );
+        _ = try stream.buildHistograms(
+            allocator,
+            histogram_params,
+            bcm.numACContexts(),
+            ac_tokens_ans[p * fd.num_groups ..][0..fd.num_groups],
+            &ac_codes[p],
+            writer,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,6 +1491,9 @@ pub const LossyImage = struct {
     xsize: usize,
     ysize: usize,
     planes: [3][]f32,
+    /// false for kDCFrame decodes: the planes hold the raw XYB samples
+    /// (the DC-frame pipeline writes before the color conversion).
+    linear: bool = true,
 
     pub fn deinit(self: *LossyImage) void {
         for (&self.planes) |p| self.allocator.free(p);
@@ -1470,10 +1702,41 @@ fn adaptiveDCSmoothing(
     }
 }
 
+/// The dequantized DC planes a previously decoded `kDCFrame` provides
+/// (`shared->dc = &dc_frames[dc_level]`, passes_state.cc): three planes
+/// of `xsize_blocks x ysize_blocks` XYB-ordered samples. Owned by the
+/// caller's DC-frame store.
+pub const DcFramePlanes = struct {
+    planes: [3][]f32,
+    xsize: usize,
+    ysize: usize,
+};
+
+/// The per-codestream DC frame store: `dc_frames[level - 1]` holds the
+/// output of the level-`level` DC frame (libjxl
+/// `PassesDecoderState::SharedStorage::dc_frames[4]`).
+pub const DcFrames = [4]?DcFramePlanes;
+
+pub fn freeDcFrames(allocator: Allocator, frames: *DcFrames) void {
+    for (frames) |*f| {
+        if (f.*) |*dc| {
+            for (dc.planes) |p| allocator.free(p);
+            f.* = null;
+        }
+    }
+}
+
 /// The full lossy VarDCT frame decode. `codestream` is the frame's
 /// section bytes with `section_starts/sizes` from the TOC (the same
 /// layout `decodeTranscodeFrame` consumes). `refs` carries the decoded
-/// patch reference frames. Produces linear-sRGB float planes.
+/// patch reference frames. `dc_frames` is the codestream DC-frame store:
+/// a frame with `kUseDcFrame` reads its DC planes from
+/// `dc_frames[dc_level]` instead of the DC-group VarDCTDC streams
+/// (passes_state.cc `shared->dc = &dc_frames[dc_level]`, quant_dc
+/// zero-filled, adaptive DC smoothing skipped). `out_xyb` keeps the
+/// output in XYB (the `kDCFrame` pipeline writes its result into the DC
+/// frame store before the color conversion stage). Produces
+/// linear-sRGB float planes otherwise.
 pub fn decodeLossyFrame(
     allocator: Allocator,
     metadata: *const metadata_mod.ImageMetadata,
@@ -1484,16 +1747,31 @@ pub fn decodeLossyFrame(
     section_starts: []const usize,
     section_sizes: []const u32,
     refs: *patches_mod.RefStore,
+    dc_frames: ?*const DcFrames,
+    out_xyb: bool,
 ) !LossyImage {
     if (frame.encoding != .var_dct) return error.UnsupportedVarDct;
-    if (frame.frame_type != .regular) return error.UnsupportedFrameFeatures;
-    if (!frame.is_last) return error.UnsupportedFrameFeatures;
+    // kDCFrame (progressive DC) frames decode like regular ones but
+    // write their result into the DC frame store; they are never last.
+    if (frame.frame_type != .regular and frame.frame_type != .dc_frame) {
+        return error.UnsupportedFrameFeatures;
+    }
+    if (frame.frame_type == .regular and !frame.is_last) {
+        return error.UnsupportedFrameFeatures;
+    }
     if (frame.upsampling != 1 and frame.upsampling != 2 and
         frame.upsampling != 4 and frame.upsampling != 8)
     {
         return error.UnsupportedFrameFeatures;
     }
-    if (frame.passes.num_passes != 1) return error.UnsupportedFrameFeatures;
+    // Progressive AC: the AC coefficients are split over
+    // `frame.passes.num_passes` passes (each with its own coefficient
+    // orders and histogram sets, `ProcessACGlobal` reads them in a
+    // loop); the per-pass values are shifted by `passes.shift[pass]`
+    // and accumulated (DecodeACVarBlock's `+= coeff << shift`).
+    const num_passes: usize = frame.passes.num_passes;
+    if (num_passes != 1 and out_xyb) return error.UnsupportedFrameFeatures;
+    const uses_dc_frame = frame.flags & frame_mod.Flags.kUseDcFrame != 0;
     if (frame.color_transform != .xyb) return error.UnsupportedColorTransform;
     // EPF (any iters) is handled below via the ACMetadata sigma inputs;
     // custom weight/sigma/sharpness fields were already rejected by
@@ -1501,11 +1779,20 @@ pub fn decodeLossyFrame(
     if (frame.loop_filter.epf_iters > 3) return error.UnsupportedFrameFeatures;
     if (metadata.numExtraChannels() != 0) return error.UnsupportedFrameFeatures;
     if (frame.custom_size_or_origin) return error.UnsupportedFrameFeatures;
-    if (frame.flags &
-        (frame_mod.Flags.kSplines |
-            frame_mod.Flags.kUseDcFrame) != 0)
-    {
+    if (frame.flags & frame_mod.Flags.kSplines != 0) {
         return error.UnsupportedFrameFeatures;
+    }
+    var dc_in: ?*const DcFramePlanes = null;
+    if (uses_dc_frame) {
+        const store = dc_frames orelse return error.UnsupportedFrameFeatures;
+        // `shared->dc = &dc_frames[dc_level]`; dc_level < 4 required
+        // (passes_state.cc rejects level 4).
+        if (frame.dc_level >= 4) return error.UnsupportedFrameFeatures;
+        if (store[@intCast(frame.dc_level)]) |*dcp| {
+            dc_in = dcp;
+        } else {
+            return error.UnsupportedFrameFeatures;
+        }
     }
     const wants_patches = frame.flags & frame_mod.Flags.kPatches != 0;
     const wants_noise = frame.flags & frame_mod.Flags.kNoise != 0;
@@ -1559,10 +1846,21 @@ pub fn decodeLossyFrame(
     // post-allocation rejection.)
     defer if (qdc_ok) allocator.free(quant_dc_buckets);
     defer if (qf_ok) allocator.free(qf_field);
-    var ac_code = dec_ans.ANSCode{};
-    defer ac_code.deinit(allocator);
-    var ac_context_map: std.ArrayList(u8) = .empty;
-    defer ac_context_map.deinit(allocator);
+    // Per-pass AC entropy state: one coefficient-order array, histogram
+    // code and context map per pass (dec_frame ProcessACGlobal reads
+    // them in a `num_passes` loop). Single-pass frames use index 0.
+    var pass_codes: []dec_ans.ANSCode = &.{};
+    var pass_codes_ok = false;
+    defer if (pass_codes_ok) {
+        for (pass_codes) |*c| c.deinit(allocator);
+        allocator.free(pass_codes);
+    };
+    var pass_ctx_maps: []std.ArrayList(u8) = &.{};
+    var pass_ctx_maps_ok = false;
+    defer if (pass_ctx_maps_ok) {
+        for (pass_ctx_maps) |*m| m.deinit(allocator);
+        allocator.free(pass_ctx_maps);
+    };
     var noise_params = noise_mod.NoiseParams{};
     var ac_num_histograms: usize = 1;
     var epf_sharp: []u8 = &.{};
@@ -1579,10 +1877,13 @@ pub fn decodeLossyFrame(
     );
     defer acs_img.deinit();
     var used_acs: u32 = 0;
-    // The flat coefficient-order array (all 13 buckets).
-    var orders: []u32 = &.{};
-    var orders_ok = false;
-    defer if (orders_ok) allocator.free(orders);
+    // Per-pass flat coefficient-order arrays (all 13 buckets each).
+    var pass_orders: [][]u32 = &.{};
+    var pass_orders_ok = false;
+    defer if (pass_orders_ok) {
+        for (pass_orders) |o| allocator.free(o);
+        allocator.free(pass_orders);
+    };
 
     // --- DC global ---
     {
@@ -1714,6 +2015,20 @@ pub fn decodeLossyFrame(
     }
 
     // --- DC groups ---
+    // With kUseDcFrame the DC comes entirely from the previously decoded
+    // DC frame (passes_state.cc `shared->dc = &dc_frames[dc_level]`):
+    // the DC group sections carry no VarDCTDC stream at all (dec_frame
+    // ProcessDCGroup skips DecodeVarDCTDC), the empty ModularDC streams
+    // read nothing, and quant_dc stays zero-filled (the AC block contexts
+    // all see bucket 0 — symmetric with the encoder's ZeroFillImage).
+    if (dc_in) |dcp| {
+        if (dcp.xsize != fd.xsize_blocks or dcp.ysize != fd.ysize_blocks) {
+            return error.UnsupportedFrameFeatures;
+        }
+        for (0..3) |c| {
+            @memcpy(dc[c], dcp.planes[c]);
+        }
+    }
     for (0..fd.num_dc_groups) |g| {
         var sec_fresh: BitReader = undefined;
         var sec_fresh_open = false;
@@ -1736,13 +2051,14 @@ pub fn decodeLossyFrame(
         // `extra_precision` fractional bits; DequantDC scales the step by
         // 1/(1 << extra_precision). Adaptive DC smoothing keeps the
         // unscaled MulDC factors (dec_frame.cc passes MulDC directly).
-        const extra_precision = sec.readBits(2);
+        // Skipped entirely for kUseDcFrame frames.
+        const extra_precision: usize = if (uses_dc_frame) 0 else sec.readBits(2);
         const dc_mul: f32 = 1.0 / @as(
             f32,
             @floatFromInt(@as(u32, 1) << @intCast(extra_precision)),
         );
         // VarDCTDC stream.
-        {
+        if (!uses_dc_frame) {
             var img = Image.create(allocator);
             defer img.deinit();
             for (0..3) |_| {
@@ -1981,8 +2297,12 @@ pub fn decodeLossyFrame(
         );
     }
 
-    // Adaptive DC smoothing (between DC and AC processing).
-    if (frame.flags & frame_mod.Flags.kSkipAdaptiveDCSmoothing == 0) {
+    // Adaptive DC smoothing (between DC and AC processing). Skipped for
+    // kUseDcFrame frames (dec_frame.cc FinalizeDC: the DC frame output is
+    // used as-is).
+    if (!uses_dc_frame and
+        frame.flags & frame_mod.Flags.kSkipAdaptiveDCSmoothing == 0)
+    {
         try adaptiveDCSmoothing(
             &dc,
             fd.xsize_blocks,
@@ -2018,37 +2338,53 @@ pub fn decodeLossyFrame(
                 @as(usize, @intCast(sec.readBits(num_histo_bits)))
             else
                 0);
-        const used_orders = U32Coder.read(
-            coeff_order_mod.kOrderEnc,
-            sec,
-        );
-        orders = try allocator.alloc(
-            u32,
-            ac_strategy_mod.kCoeffOrderMaxSize,
-        );
-        orders_ok = true;
-        try coeff_order_mod.decodeCoeffOrdersGeneral(
-            allocator,
-            used_orders,
-            used_acs,
-            orders,
-            sec,
-        );
+        // The number of AC histogram sets is used per group below.
+        ac_num_histograms = num_histograms;
+        // One used_orders + coeff-orders + histogram set per pass
+        // (dec_frame.cc ProcessACGlobal: `for (size_t i = 0; i <
+        // frame_header_.passes.num_passes; i++)`).
+        pass_codes = try allocator.alloc(dec_ans.ANSCode, num_passes);
+        pass_codes_ok = true;
+        for (pass_codes) |*c| c.* = dec_ans.ANSCode{};
+        pass_ctx_maps = try allocator.alloc(std.ArrayList(u8), num_passes);
+        pass_ctx_maps_ok = true;
+        for (pass_ctx_maps) |*m| m.* = .empty;
+        pass_orders = try allocator.alloc([]u32, num_passes);
+        pass_orders_ok = true;
+        // (Slots are pre-emptied so the defer's free is a no-op on the
+        // error paths of later passes.)
+        for (pass_orders) |*o| o.* = &.{};
+        for (0..num_passes) |p| {
+            const used_orders = U32Coder.read(
+                coeff_order_mod.kOrderEnc,
+                sec,
+            );
+            const po = try allocator.alloc(
+                u32,
+                ac_strategy_mod.kCoeffOrderMaxSize,
+            );
+            pass_orders[p] = po;
+            try coeff_order_mod.decodeCoeffOrdersGeneral(
+                allocator,
+                used_orders,
+                used_acs,
+                po,
+                sec,
+            );
+            try dec_ans.decodeHistograms(
+                allocator,
+                sec,
+                num_histograms * block_ctx_map.numACContexts(),
+                &pass_codes[p],
+                &pass_ctx_maps[p],
+                false,
+            );
+        }
         // Compute the dequant tables for every used strategy
         // (`EnsureComputed(used_acs)`).
         try dm.ensureComputed(used_acs);
-        try dec_ans.decodeHistograms(
-            allocator,
-            sec,
-            num_histograms * block_ctx_map.numACContexts(),
-            &ac_code,
-            &ac_context_map,
-            false,
-        );
-        // The number of AC histogram sets is used per group below.
-        ac_num_histograms = num_histograms;
         if (debug_acs) {
-            std.debug.print("used_acs = 0x{x:0>8}, num_histograms = {d}\n", .{ used_acs, ac_num_histograms });
+            std.debug.print("used_acs = 0x{x:0>8}, num_histograms = {d}, num_passes = {d}\n", .{ used_acs, ac_num_histograms, num_passes });
             for (0..ac_strategy_mod.kNumValidStrategies) |o| {
                 if (used_acs & (@as(u32, 1) << @as(u5, @intCast(o))) != 0) {
                     std.debug.print("  strategy {d}: {d} blocks\n", .{ o, acs_img.countBlocks(@enumFromInt(o)) });
@@ -2111,49 +2447,73 @@ pub fn decodeLossyFrame(
     const histo_selector_bits = ceilLog2Nonzero(ac_num_histograms);
 
     for (0..fd.num_groups) |g| {
-        var sec_fresh: BitReader = undefined;
-        var sec_fresh_open = false;
-        defer if (sec_fresh_open) sec_fresh.close() catch {};
-        var sec: *BitReader = undefined;
-        if (single_section) {
-            sec = &sec0;
-        } else {
-            const s = toc_mod.acGroupIndex(
+        // One section per pass (toc acGroupIndex(pass, group)); each pass
+        // reads its own histogram selector and ANS stream
+        // (GetBlockFromBitstream::Init per pass).
+        var pass_secs = try allocator.alloc(BitReader, num_passes);
+        defer allocator.free(pass_secs);
+        var pass_secs_open = try allocator.alloc(bool, num_passes);
+        defer allocator.free(pass_secs_open);
+        @memset(pass_secs_open, false);
+        defer for (0..num_passes) |p| {
+            if (pass_secs_open[p]) pass_secs[p].close() catch {};
+        };
+        var ctx_offsets = try allocator.alloc(usize, num_passes);
+        defer allocator.free(ctx_offsets);
+        var readers = try allocator.alloc(dec_ans.ANSSymbolReader, num_passes);
+        var readers_init: usize = 0;
+        defer {
+            for (readers[0..readers_init]) |*r| r.deinit();
+            allocator.free(readers);
+        }
+        var caches = try allocator.alloc(ac_coefficient.GroupCoeffCache, num_passes);
+        var caches_init: usize = 0;
+        defer {
+            for (caches[0..caches_init]) |*ch| ch.deinit();
+            allocator.free(caches);
+        }
+        for (0..num_passes) |p| {
+            var sec: *BitReader = undefined;
+            if (single_section) {
+                sec = &sec0;
+            } else {
+                const s = toc_mod.acGroupIndex(
+                    p,
+                    g,
+                    fd.num_groups,
+                    fd.num_dc_groups,
+                );
+                const start = section_starts[s];
+                pass_secs[p] = BitReader.init(
+                    sections[start .. start + section_sizes[s]],
+                );
+                pass_secs_open[p] = true;
+                sec = &pass_secs[p];
+            }
+            // Select this group's AC histogram set for the pass
+            // (GetBlockFromBitstream::Init): `histo_selector_bits` bits
+            // ahead of the ANS stream.
+            var cur_histogram: usize = 0;
+            if (histo_selector_bits != 0) {
+                cur_histogram = sec.readBits(histo_selector_bits);
+            }
+            if (cur_histogram >= ac_num_histograms)
+                return error.InvalidANSStream;
+            ctx_offsets[p] = cur_histogram * block_ctx_map.numACContexts();
+
+            readers[p] = try dec_ans.ANSSymbolReader.create(
+                allocator,
+                &pass_codes[p],
+                sec,
                 0,
-                g,
-                fd.num_groups,
-                fd.num_dc_groups,
             );
-            const start = section_starts[s];
-            sec_fresh = BitReader.init(
-                sections[start .. start + section_sizes[s]],
+            readers_init += 1;
+            caches[p] = try ac_coefficient.GroupCoeffCache.init(
+                allocator,
             );
-            sec_fresh_open = true;
-            sec = &sec_fresh;
+            caches_init += 1;
         }
         const rect = fd.blockGroupRect(g);
-
-        // Select this group's AC histogram set (GetBlockFromBitstream::
-        // Init): `histo_selector_bits` bits ahead of the ANS stream.
-        var cur_histogram: usize = 0;
-        if (histo_selector_bits != 0) {
-            cur_histogram = sec.readBits(histo_selector_bits);
-        }
-        if (cur_histogram >= ac_num_histograms)
-            return error.InvalidANSStream;
-        const ctx_offset = cur_histogram * block_ctx_map.numACContexts();
-
-        var reader = try dec_ans.ANSSymbolReader.create(
-            allocator,
-            &ac_code,
-            sec,
-            0,
-        );
-        defer reader.deinit();
-        var cache = try ac_coefficient.GroupCoeffCache.init(
-            allocator,
-        );
-        defer cache.deinit();
 
         for (0..rect.ysize) |by| {
             const qdc_row = quant_dc_buckets[(rect.y0 + by) * fd.xsize_blocks + rect.x0 ..][0..rect.xsize];
@@ -2188,37 +2548,50 @@ pub fn decodeLossyFrame(
                 for (&qblock) |*qb| @memset(qb.*[0..size], 0);
 
                 // Coefficients, channel order Y, X, B (libjxl
-                // `for (int c : {1, 0, 2})`).
-                for ([3]usize{ 1, 0, 2 }) |c| {
-                    const order = orders[coeffOrderOffset(ord_bucket, c)..][0..size];
-                    // The nzeros rows span the whole covered rectangle
-                    // (`y * nzeros_stride` indexing in
-                    // decodeACVarBlock), so hand it the plane tail.
-                    const row = cache.nzeros[c][by * 32 ..];
-                    const top: ?[]const i32 = if (by == 0)
-                        null
+                // `for (int c : {1, 0, 2})`), one round per pass into the
+                // shared accumulator block: each pass's values are
+                // shifted by `passes.shift[pass]` and added
+                // (DecodeACVarBlock `block[order[k]] += coeff << shift`).
+                for (0..num_passes) |pass| {
+                    const pass_shift: u5 = @intCast(frame.passes.shift[pass]);
+                    const sec: *BitReader = if (single_section)
+                        &sec0
                     else
-                        cache.nzeros[c][(by - 1) * 32 ..];
-                    try ac_coefficient.decodeACVarBlock(
-                        &reader,
-                        sec,
-                        ac_context_map.items,
-                        order,
-                        ord_bucket,
-                        log2cb,
-                        llf_x,
-                        llf_y,
-                        row,
-                        top,
-                        ctx_offset,
-                        c,
-                        bx,
-                        bx,
-                        qdc_row,
-                        @intCast(quant),
-                        &block_ctx_map,
-                        qblock[c],
-                    );
+                        &pass_secs[pass];
+                    const orders = pass_orders[pass];
+                    const cache = &caches[pass];
+                    for ([3]usize{ 1, 0, 2 }) |c| {
+                        const order = orders[coeffOrderOffset(ord_bucket, c)..][0..size];
+                        // The nzeros rows span the whole covered rectangle
+                        // (`y * nzeros_stride` indexing in
+                        // decodeACVarBlock), so hand it the plane tail.
+                        const row = cache.nzeros[c][by * 32 ..];
+                        const top: ?[]const i32 = if (by == 0)
+                            null
+                        else
+                            cache.nzeros[c][(by - 1) * 32 ..];
+                        try ac_coefficient.decodeACVarBlock(
+                            &readers[pass],
+                            sec,
+                            pass_ctx_maps[pass].items,
+                            order,
+                            ord_bucket,
+                            log2cb,
+                            llf_x,
+                            llf_y,
+                            row,
+                            top,
+                            ctx_offsets[pass],
+                            c,
+                            bx,
+                            bx,
+                            qdc_row,
+                            @intCast(quant),
+                            &block_ctx_map,
+                            qblock[c],
+                            pass_shift,
+                        );
+                    }
                 }
 
                 // Dequant (+ bias) with the strategy's table; CfL from the
@@ -2283,7 +2656,9 @@ pub fn decodeLossyFrame(
                 bx += llf_x;
             }
         }
-        if (!reader.checkANSFinalState()) return error.InvalidANSStream;
+        for (0..num_passes) |p| {
+            if (!readers[p].checkANSFinalState()) return error.InvalidANSStream;
+        }
     }
 
     // --- Gaborish ---
@@ -2391,6 +2766,37 @@ pub fn decodeLossyFrame(
     }
 
     // --- XYB -> linear ---
+    // kDCFrame output keeps the raw XYB planes: the render pipeline's
+    // write-to-dc_frames stage sits before the color conversion
+    // (dec_cache.cc), and the values are consumed as DC coefficients by
+    // the frame with kUseDcFrame.
+    if (out_xyb) {
+        var out = LossyImage{
+            .allocator = allocator,
+            .xsize = xsize,
+            .ysize = ysize,
+            .planes = xyb,
+            .linear = false,
+        };
+        // Ownership of the xyb planes moves to the result.
+        xyb_ok = false;
+        // The DC frame decodes at its own (smaller) size; crop the
+        // coded plane grid to the exact frame size.
+        if (plane_w != xsize or plane_h != ysize) {
+            for (0..3) |c| {
+                const p = try allocator.alloc(f32, xsize * ysize);
+                @memset(p, 0);
+                for (0..ysize) |y| {
+                    for (0..xsize) |x| {
+                        p[y * xsize + x] = out.planes[c][y * plane_w + x];
+                    }
+                }
+                allocator.free(out.planes[c]);
+                out.planes[c] = p;
+            }
+        }
+        return out;
+    }
     var out = LossyImage{
         .allocator = allocator,
         .xsize = xsize,
@@ -2425,3 +2831,61 @@ fn intFromFloatRounded(v: f32) i32 {
 /// Debug switch for the AC-strategy dump (no portable getenv in this
 /// std; flip the constant when diagnosing varblock files).
 pub var debug_acs: bool = false;
+
+test "splitAcCoefficients: split + accumulate reconstructs every value" {
+    const alloc = std.testing.allocator;
+    // Deterministic signed coefficients covering both split modes.
+    const bw = 5;
+    const bh = 3;
+    var ac: [3][]i32 = undefined;
+    for (&ac) |*pl| {
+        pl.* = try alloc.alloc(i32, bw * bh * 64);
+    }
+    defer for (&ac) |pl| alloc.free(pl);
+    var rng = std.Random.DefaultPrng.init(1234);
+    const rand = rng.random();
+    for (&ac) |*pl| {
+        for (pl.*) |*v| {
+            v.* = @intCast(@as(i64, @intCast(rand.int(u16) % 2001)) - 1000);
+        }
+    }
+    // Both modes: (2,3,8) progressive and (8s1,8s0) qprogressive.
+    const modes = [_]struct { nc: [4]usize, shifts: [4]usize, n: usize }{
+        .{ .nc = .{ 2, 3, 8, 8 }, .shifts = .{ 0, 0, 0, 0 }, .n = 3 },
+        .{ .nc = .{ 8, 8, 8, 8 }, .shifts = .{ 1, 0, 0, 0 }, .n = 2 },
+    };
+    for (modes) |mode| {
+        var planes: [4][3][]i32 = .{
+            .{ &.{}, &.{}, &.{} },
+            .{ &.{}, &.{}, &.{} },
+            .{ &.{}, &.{}, &.{} },
+            .{ &.{}, &.{}, &.{} },
+        };
+        for (0..mode.n) |p| {
+            for (0..3) |c| {
+                planes[p][c] = try alloc.alloc(i32, bw * bh * 64);
+            }
+        }
+        defer for (0..mode.n) |p| {
+            for (0..3) |c| alloc.free(planes[p][c]);
+        };
+        try splitAcCoefficients(&ac, bw, bh, &mode.nc, &mode.shifts, mode.n, &planes);
+        // Accumulate exactly like the decoder: block[order[k]] +=
+        // (magnitude << shift) over all passes (order = identity here;
+        // the LLF position 0 is never coded — it stays 0).
+        for (0..3) |c| {
+            for (0..bw * bh * 64) |i| {
+                var v: i32 = 0;
+                for (0..mode.n) |p| {
+                    const s: u5 = @intCast(mode.shifts[p]);
+                    v += std.math.shl(i32, planes[p][c][i], s);
+                }
+                const want: i32 = if (i % 64 == 0) 0 else ac[c][i];
+                // (i % 64 == 0 is the DC position, excluded from AC.)
+                if (i % 64 != 0) {
+                    try std.testing.expectEqual(want, v);
+                }
+            }
+        }
+    }
+}
