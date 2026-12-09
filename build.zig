@@ -13,12 +13,16 @@ pub fn build(b: *std.Build) void {
     });
     const brotli_mod = brotli_dep.module("brotli");
 
+    const bitio_dep = b.dependency("bitio", .{});
+    const bitio_mod = bitio_dep.module("bitio");
+
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
     lib_mod.addImport("brotli", brotli_mod);
+    lib_mod.addImport("bitio", bitio_mod);
 
     const lib = b.addLibrary(.{
         .name = "jxl",
@@ -33,6 +37,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("jxl", lib_mod);
     exe_mod.addImport("brotli", brotli_mod);
+    exe_mod.addImport("bitio", bitio_mod);
 
     const exe = b.addExecutable(.{
         .name = "jxltool",
@@ -57,6 +62,21 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     const run_step = b.step("run", "Run jxltool");
     run_step.dependOn(&run_cmd.step);
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_bitio.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("jxl", lib_mod);
+    bench_mod.addImport("bitio", bitio_mod);
+    const bench_exe = b.addExecutable(.{
+        .name = "bench-bitio",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench-bitio", "Run bitio vs bit_io benchmark");
+    bench_step.dependOn(&run_bench.step);
 
     const lib_tests = b.addTest(.{ .root_module = lib_mod });
     const run_lib_tests = b.addRunArtifact(lib_tests);

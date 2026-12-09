@@ -1,139 +1,130 @@
-//! Bit-level I/O, bit-exact ports of libjxl `dec_bit_reader.h` and
-//! `enc_bit_writer.h`.
+//! Bit-level I/O for the JXL codestream: a thin adapter over the `bitio`
+//! package that keeps the bit-exact semantics of the libjxl port
+//! (`dec_bit_reader.h` / `enc_bit_writer.h`).
+//!
+//! The accumulator mechanics (bulk little-endian 64-bit refill, the
+//! zlib-style amortization) live in `bitio.FastBitReader`; this module
+//! supplies the libjxl-specific behavior on top:
+//!  - silent zero-padded overread: reads past the end of the stream
+//!    return zeros and are only flagged by `close()` /
+//!    `allReadsWithinBounds()` (via `bitio.PaddedSliceSource`);
+//!  - `skipBits` over whole sections with libjxl overflow accounting;
+//!  - a growing zero-padded writer buffer (`bitio.ListSink`).
 //!
 //! Both sides are little-endian and LSB-first within a byte, exactly as in
 //! the JPEG XL codestream specification.
 
 const std = @import("std");
+const bitio = @import("bitio");
 
 pub const kMaxBitsPerCall: usize = 56;
 pub const kBitsPerByte: usize = 8;
 
-/// Port of `jxl::BitReader`.
+const FastR = bitio.FastBitReader(.lsb_first, bitio.PaddedSliceSource);
+const FastW = bitio.FastBitWriter(.lsb_first, bitio.ListSink);
+
+/// Port of `jxl::BitReader`, delegating the accumulator work to bitio.
 ///
-/// Reads bits written by `BitWriter`. Refills a 64-bit buffer with
-/// little-endian loads; reading past the end of the stream returns zeros
-/// and is flagged by `close()` / `allReadsWithinBounds()`, matching libjxl.
+/// Reads bits written by `BitWriter`. Reading past the end of the stream
+/// returns zeros and is flagged by `close()` / `allReadsWithinBounds()`,
+/// matching libjxl.
 pub const BitReader = struct {
-    data: []const u8,
-    next: usize = 0, // index of the next byte to load
-    buf: u64 = 0,
-    bits_in_buf: usize = 0, // [0, 64)
-    overread: u64 = 0, // bytes past the end assumed zero
+    r: FastR,
     checked_out_of_bounds_bits: usize = 0,
     close_called: bool = false,
 
-    /// `bytes` need not be aligned nor padded. Calls refill() like libjxl.
+    /// `bytes` need not be aligned nor padded. Refills immediately.
     pub fn init(bytes: []const u8) BitReader {
-        var br = BitReader{ .data = bytes };
+        var br = BitReader{ .r = FastR.init(bitio.PaddedSliceSource.init(bytes)) };
         br.refill();
         return br;
     }
 
-    /// Based on variant 4 (plus bounds-checking), see
-    /// fgiesen.wordpress.com/2018/02/20/reading-bits-in-far-too-many-ways-part-2/
+    /// Tops the accumulator up to >= 56 bits (one bulk LE-64 load in the
+    /// common case); a no-op when the accumulator is already full enough.
     pub fn refill(self: *BitReader) void {
-        if (self.next + 8 > self.data.len) {
-            self.boundsCheckedRefill();
-        } else {
-            // Safe to load 64 bits; insert valid (possibly nonzero) bits above
-            // bits_in_buf. The shift requires bits_in_buf < 64.
-            const le64 = std.mem.readInt(
-                u64,
-                self.data[self.next..][0..8],
-                .little,
-            );
-            self.buf |= le64 << @intCast(self.bits_in_buf);
-
-            // Advance by bytes fully absorbed into the buffer.
-            self.next += (63 - self.bits_in_buf) >> 3;
-
-            // We absorbed a multiple of 8 bits, so the lower 3 bits of
-            // bits_in_buf must remain unchanged. Set the three upper bits so
-            // the result >= 56.
-            self.bits_in_buf |= 56;
-            std.debug.assert(56 <= self.bits_in_buf and self.bits_in_buf < 64);
-        }
-    }
-
-    fn boundsCheckedRefill(self: *BitReader) void {
-        // Read whole bytes until we have [56, 64) bits.
-        while (self.bits_in_buf < 64 - kBitsPerByte) : (self.bits_in_buf += kBitsPerByte) {
-            if (self.next >= self.data.len) break;
-            self.buf |= @as(u64, self.data[self.next]) << @intCast(self.bits_in_buf);
-            self.next += 1;
-        }
-        std.debug.assert(self.bits_in_buf < 64);
-
-        // Add extra bytes as 0 at the end of the stream. If these bits are
-        // read, close() will report a failure.
-        const extra_bytes = (63 - self.bits_in_buf) / kBitsPerByte;
-        self.overread += extra_bytes;
-        self.bits_in_buf += extra_bytes * kBitsPerByte;
-
-        std.debug.assert(self.bits_in_buf < 64);
-        std.debug.assert(self.bits_in_buf >= 56);
+        self.r.refill();
     }
 
     /// Returns the bits that would be returned by read() without consuming.
     /// It is legal to peek at more bits than present; those bits are zero.
-    pub fn peekFixedBits(self: *const BitReader, comptime N: usize) u64 {
+    /// Hot path: refills once, then reads the accumulator directly — after
+    /// a refill the accumulator holds >= 56 bits (PaddedSliceSource keeps
+    /// refilling with zeros past the end), and the bits above `cnt` are
+    /// always zero, so the mask yields valid-or-zero bits like libjxl.
+    pub fn peekFixedBits(self: *BitReader, comptime N: usize) u64 {
         comptime std.debug.assert(N <= kMaxBitsPerCall);
-        return self.buf & ((@as(u64, 1) << @intCast(N)) - 1);
+        if (self.r.cnt < N) self.refill();
+        return self.r.acc & ((@as(u64, 1) << @intCast(N)) - 1);
     }
 
-    pub fn peekBits(self: *const BitReader, nbits: usize) u64 {
+    pub fn peekBits(self: *BitReader, nbits: usize) u64 {
         std.debug.assert(nbits <= kMaxBitsPerCall);
-        const mask = (@as(u64, 1) << @intCast(nbits)) - 1;
-        return self.buf & mask;
+        if (self.r.cnt < nbits) self.refill();
+        return self.r.acc & ((@as(u64, 1) << @intCast(nbits)) - 1);
     }
 
     /// Removes bits from the buffer. The buffer must contain at least
     /// num_bits.
     pub fn consume(self: *BitReader, num_bits: usize) void {
-        std.debug.assert(self.bits_in_buf >= num_bits);
-        self.bits_in_buf -= num_bits;
-        self.buf >>= @intCast(num_bits);
+        std.debug.assert(num_bits <= 64);
+        self.r.consume(@intCast(num_bits)) catch unreachable;
     }
 
     pub fn readBits(self: *BitReader, nbits: usize) u64 {
-        self.refill();
-        const bits = self.peekBits(nbits);
-        self.consume(nbits);
+        if (self.r.cnt < nbits) self.refill();
+        const bits = self.r.acc & ((@as(u64, 1) << @intCast(nbits)) - 1);
+        self.r.acc >>= @intCast(nbits);
+        self.r.cnt -= @intCast(nbits);
         return bits;
     }
 
     pub fn readFixedBits(self: *BitReader, comptime N: usize) u64 {
-        self.refill();
-        const bits = self.peekFixedBits(N);
-        self.consume(N);
+        if (self.r.cnt < N) self.refill();
+        const bits = self.r.acc & ((@as(u64, 1) << N) - 1);
+        self.r.acc >>= N;
+        self.r.cnt -= N;
         return bits;
     }
 
     /// Equivalent to calling readFixedBits(1) `skip0` times, but much faster.
+    /// Mirrors the libjxl `BitReader::SkipBits` overflow accounting: an
+    /// oversized skip poisons the position so `close()` reports failure.
     pub fn skipBits(self: *BitReader, skip0: usize) void {
         var skip = skip0;
-        // Buffer is large enough - don't zero buf_ below.
-        if (skip <= self.bits_in_buf) {
-            self.consume(skip);
+        // Buffer is large enough - don't zero acc below.
+        if (skip <= self.r.cnt) {
+            if (skip == 64) {
+                self.r.acc = 0;
+            } else {
+                self.r.acc >>= @intCast(skip);
+            }
+            self.r.cnt -= @intCast(skip);
             return;
         }
 
-        // First deduct what we can satisfy from the buffer.
-        skip -= self.bits_in_buf;
-        self.bits_in_buf = 0;
-        self.buf = 0;
+        // First deduct what we can satisfy from the buffer: zero the
+        // accumulator; dropping `cnt` moves those buffered bits into the
+        // consumed count (bitPosition() == bits_fed - cnt), matching the
+        // libjxl `bits_in_buf = 0` step.
+        skip -= self.r.cnt;
+        self.r.cnt = 0;
+        self.r.acc = 0;
 
-        // Skip whole bytes.
+        // Skip whole bytes straight through the source (O(1), like libjxl).
         const whole_bytes = skip / kBitsPerByte;
         skip %= kBitsPerByte;
-        const avail = self.data.len - @min(self.next, self.data.len);
+        const avail = self.r.src.data.len - @min(self.r.src.pos, self.r.src.data.len);
         if (whole_bytes > avail) {
-            // Overflow condition; consume bits in overread_bytes_.
-            self.next = self.data.len;
+            // Overflow condition; jump the accounting past the end
+            // (libjxl moves `next` to data.len and counts 8 overread bytes).
+            const jumped = avail;
+            self.r.src.pos += jumped;
+            self.r.bits_fed += @as(u64, jumped) * kBitsPerByte + 8 * kBitsPerByte;
             skip += kBitsPerByte;
         } else {
-            self.next += whole_bytes;
+            self.r.src.advanceBytes(whole_bytes);
+            self.r.bits_fed += @as(u64, whole_bytes) * kBitsPerByte;
         }
 
         self.refill();
@@ -141,12 +132,11 @@ pub const BitReader = struct {
     }
 
     pub fn totalBitsConsumed(self: *const BitReader) usize {
-        const bytes_read = self.next + @as(usize, @intCast(self.overread));
-        return bytes_read * kBitsPerByte - self.bits_in_buf;
+        return @intCast(self.r.bitPosition());
     }
 
     pub fn totalBytes(self: *const BitReader) usize {
-        return self.data.len;
+        return self.r.src.data.len;
     }
 
     pub fn jumpToByteBoundary(self: *BitReader) !void {
@@ -160,8 +150,9 @@ pub const BitReader = struct {
     /// Forces the reader into an out-of-bounds state, like
     /// `BitReader::MarkUnhealthy`.
     pub fn markUnhealthy(self: *BitReader) void {
-        self.next = self.data.len;
-        self.overread += 8;
+        const jumped = self.r.src.data.len - @min(self.r.src.pos, self.r.src.data.len);
+        self.r.src.pos += jumped;
+        self.r.bits_fed += @as(u64, jumped) * kBitsPerByte + 8 * kBitsPerByte;
     }
 
     /// Returns whether all bits read so far were within the input bounds.
@@ -183,91 +174,62 @@ pub const BitReader = struct {
     }
 };
 
-/// Port of `jxl::BitWriter`.
+/// Port of `jxl::BitWriter`, delegating the accumulator work to bitio.
 ///
 /// Writes bits into bytes in increasing addresses, least-significant-bit
 /// first within a byte. Unlike libjxl (which uses an explicit Allotment
 /// mechanism), this implementation simply grows a zero-padded byte buffer.
 pub const BitWriter = struct {
-    bits_written: usize = 0,
-    storage: std.ArrayList(u8) = .empty,
-    allocator: std.mem.Allocator,
+    w: FastW,
 
     pub fn init(allocator: std.mem.Allocator) BitWriter {
-        return .{ .allocator = allocator };
+        return .{ .w = FastW.init(bitio.ListSink.init(allocator)) };
     }
 
     pub fn deinit(self: *BitWriter) void {
-        self.storage.deinit(self.allocator);
+        self.w.sink.deinit();
     }
 
     pub fn bitsWritten(self: *const BitWriter) usize {
-        return self.bits_written;
+        return @intCast(self.w.bitPosition());
     }
 
     /// Byte-aligned view of the written data.
     /// Caller must ensure byte alignment (zeroPadToByte).
-    pub fn getSpan(self: *const BitWriter) []const u8 {
-        std.debug.assert(self.bits_written % kBitsPerByte == 0);
-        return self.storage.items[0 .. self.bits_written / kBitsPerByte];
+    pub fn getSpan(self: *BitWriter) []const u8 {
+        std.debug.assert(self.w.bitPosition() % kBitsPerByte == 0);
+        self.w.flushReady() catch @panic("OOM");
+        return self.w.sink.items()[0 .. self.w.bitPosition() / kBitsPerByte];
     }
 
     pub fn takeBytes(self: *BitWriter) ![]u8 {
-        std.debug.assert(self.bits_written % kBitsPerByte == 0);
-        const len = self.bits_written / kBitsPerByte;
-        self.storage.shrinkRetainingCapacity(len);
-        return self.storage.toOwnedSlice(self.allocator);
+        std.debug.assert(self.w.bitPosition() % kBitsPerByte == 0);
+        try self.w.finish(); // align (no-op) + drain the accumulator
+        return self.w.sink.toOwnedSlice();
     }
 
     /// Writes bits; can write up to 56 bits in one go.
     pub fn write(self: *BitWriter, n_bits: usize, bits: u64) void {
         std.debug.assert(n_bits <= kMaxBitsPerCall);
         std.debug.assert((bits >> @intCast(n_bits)) == 0);
-
-        const bytes_written = self.bits_written / kBitsPerByte;
-        const bits_in_first_byte = self.bits_written % kBitsPerByte;
-        const shifted = bits << @intCast(bits_in_first_byte);
-
-        // Ensure the next 8 bytes exist and are zero above written bits.
-        const needed = bytes_written + 8;
-        if (self.storage.items.len < needed) {
-            self.storage.appendNTimes(
-                self.allocator,
-                0,
-                needed - self.storage.items.len,
-            ) catch @panic("OOM");
-        }
-
-        const p = self.storage.items[bytes_written..][0..8];
-        const old = std.mem.readInt(u64, p, .little);
-        // Last (partial) or next byte to write must be zero-initialized!
-        // write/append maintain this invariant.
-        std.debug.assert((old >> @intCast(bits_in_first_byte)) == 0);
-        std.mem.writeInt(u64, p, old | shifted, .little);
-
-        self.bits_written += n_bits;
+        self.w.writeBitsAny(bits, @intCast(n_bits)) catch @panic("OOM");
     }
 
     pub fn zeroPadToByte(self: *BitWriter) void {
-        const remainder_bits = ((self.bits_written + 7) / 8) * 8 - self.bits_written;
-        if (remainder_bits == 0) return;
-        self.write(remainder_bits, 0);
-        std.debug.assert(self.bits_written % kBitsPerByte == 0);
+        _ = self.w.alignToByte() catch @panic("OOM");
     }
 
     /// Concatenates another writer's bits without aligning first.
-    pub fn appendUnaligned(self: *BitWriter, other: *const BitWriter) void {
-        const full_bytes = other.bits_written / kBitsPerByte;
-        const remaining_bits = other.bits_written % kBitsPerByte;
-        for (0..full_bytes) |i| {
-            self.write(8, other.storage.items[i]);
+    pub fn appendUnaligned(self: *BitWriter, other: *BitWriter) void {
+        other.w.flushReady() catch @panic("OOM");
+        // Invariant: bits_put == items().len * 8 + cnt, so after the drain
+        // items() holds exactly the whole bytes and acc the 0..7 tail bits.
+        for (other.w.sink.items()) |b| {
+            self.w.writeBitsAny(b, 8) catch @panic("OOM");
         }
-        if (remaining_bits > 0) {
-            const mask = (@as(u64, 1) << @intCast(remaining_bits)) - 1;
-            self.write(
-                remaining_bits,
-                other.storage.items[full_bytes] & mask,
-            );
+        if (other.w.cnt > 0) {
+            const mask = (@as(u64, 1) << @intCast(other.w.cnt)) - 1;
+            self.w.writeBitsAny(other.w.acc & mask, @intCast(other.w.cnt)) catch @panic("OOM");
         }
     }
 };
