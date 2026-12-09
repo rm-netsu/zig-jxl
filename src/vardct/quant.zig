@@ -6,17 +6,17 @@
 //! modular stream holding the table values).
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const fields = @import("../base/fields.zig");
-const fields_ext = @import("../header/fields_ext.zig");
+const bit_io = @import("bits").bit_io;
+const fields = @import("bits").fields;
+const fields_ext = @import("headers").fields_ext;
 
-const stream = @import("../modular/stream.zig");
-const image_mod = @import("../modular/image.zig");
-const ma = @import("../modular/ma.zig");
-const context_predict = @import("../modular/context_predict.zig");
-const enc_ans = @import("../entropy/enc_ans.zig");
-const dec_ans = @import("../entropy/dec_ans.zig");
-const ma_encode = @import("../modular/ma_encode.zig");
+const stream = @import("modular").stream;
+const image_mod = @import("modular").image;
+const ma = @import("modular").ma;
+const context_predict = @import("modular").context_predict;
+const enc_ans = @import("entropy").enc_ans;
+const dec_ans = @import("entropy").dec_ans;
+const ma_encode = @import("modular").ma_encode;
 
 const BitReader = bit_io.BitReader;
 const BitWriter = bit_io.BitWriter;

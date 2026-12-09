@@ -21,15 +21,15 @@
 
 const std = @import("std");
 
-const bit_io = @import("../base/bit_io.zig");
+const bit_io = @import("bits").bit_io;
 
-const dec_ans = @import("../entropy/dec_ans.zig");
-const enc_ans = @import("../entropy/enc_ans.zig");
-const stream = @import("../modular/stream.zig");
-const image_mod = @import("../modular/image.zig");
-const common = @import("../modular/common.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const float_convert = @import("../base/float_convert.zig");
+const dec_ans = @import("entropy").dec_ans;
+const enc_ans = @import("entropy").enc_ans;
+const stream = @import("modular").stream;
+const image_mod = @import("modular").image;
+const common = @import("modular").common;
+const metadata_mod = @import("headers").metadata;
+const float_convert = @import("bits").float_convert;
 
 const Allocator = std.mem.Allocator;
 const BitReader = bit_io.BitReader;

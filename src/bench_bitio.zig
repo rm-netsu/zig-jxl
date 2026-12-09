@@ -4,7 +4,7 @@
 //!   zig build bench-bitio -Doptimize=ReleaseFast
 const std = @import("std");
 const bitio = @import("bitio");
-const bit_io = @import("base/bit_io.zig");
+const bit_io = @import("jxl").bit_io;
 
 const JxlBitReader = bit_io.BitReader;
 const JxlBitWriter = bit_io.BitWriter;
@@ -150,7 +150,8 @@ fn writeMixedJxl(io: std.Io) u64 {
     var wi: u32 = 0;
     while (wi < payload_size / 3) : (wi += 1) {
         const n = widths_mixed[wi % widths_mixed.len];
-        w.write(n, rand.int(u64));
+        const v = rand.int(u64) & ((@as(u64, 1) << @intCast(n)) - 1);
+        w.write(n, v);
     }
     w.zeroPadToByte();
     var chk: u64 = w.bitsWritten();

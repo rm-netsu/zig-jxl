@@ -1,0 +1,17 @@
+.{
+    .name = .jxl_bits,
+    .version = "0.5.0",
+    .fingerprint = 0x6a8d393e5b170eaf,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .bitio = .{
+            .url = "git+https://github.com/rm-netsu/zig-bitio.git?ref=v0.2.0#3a0dd6dbe2c5ace0c21d19199bcfa20624af1b0f",
+            .hash = "bitio-0.2.0-Zz2ew1IjAgCgZG0Uih2AmsPQzsGNBWGGWzSMIM0N4lCk",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

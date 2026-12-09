@@ -1,0 +1,23 @@
+.{
+    .name = .jxl_headers,
+    .version = "0.5.0",
+    .fingerprint = 0x605cb91d597c06c2,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .bits = .{
+            .path = "../bits",
+        },
+        .entropy = .{
+            .path = "../entropy",
+        },
+        .brotli = .{
+            .url = "https://github.com/rm-netsu/zig-brotli/archive/8f4ae0e4bd1c7e019a863b6e6de304c98bf63644.tar.gz",
+            .hash = "brotli-0.9.0-OU5UeFpqCgBnsB9bgAFKJUznHDooPj1Pnsj4NXoBm6cn",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

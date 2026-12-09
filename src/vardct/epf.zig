@@ -20,7 +20,7 @@
 //! sigma of the output pixel itself is always in range).
 
 const std = @import("std");
-const nlee = @import("../base/nlee.zig");
+const nlee = @import("bits").nlee;
 const ac_strategy_mod = @import("ac_strategy.zig");
 const AcStrategyImage = ac_strategy_mod.AcStrategyImage;
 

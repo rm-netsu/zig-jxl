@@ -7,32 +7,32 @@
 //! trained tree -> tokens -> histograms -> sections -> TOC.
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const bits = @import("../base/bits.zig");
+const bit_io = @import("bits").bit_io;
+const bits = @import("bits").bits;
 
-const ans_common = @import("../entropy/ans_common.zig");
-const enc_ans = @import("../entropy/enc_ans.zig");
+const ans_common = @import("entropy").ans_common;
+const enc_ans = @import("entropy").enc_ans;
 
-const size_mod = @import("../header/size.zig");
-const color_mod = @import("../header/color.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
-const container_mod = @import("../header/container.zig");
-const enc_icc = @import("../header/enc_icc.zig");
+const size_mod = @import("headers").size;
+const color_mod = @import("headers").color;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
+const container_mod = @import("headers").container;
+const enc_icc = @import("headers").enc_icc;
 
-const modular_common = @import("../modular/common.zig");
-const options = @import("../modular/options.zig");
-const image_mod = @import("../modular/image.zig");
-const context_predict = @import("../modular/context_predict.zig");
-const ma = @import("../modular/ma.zig");
-const ma_encode = @import("../modular/ma_encode.zig");
-const stream = @import("../modular/stream.zig");
-const transforms = @import("../modular/transforms.zig");
-const enc_transforms = @import("../modular/enc_transforms.zig");
+const modular_common = @import("modular").common;
+const options = @import("modular").options;
+const image_mod = @import("modular").image;
+const context_predict = @import("modular").context_predict;
+const ma = @import("modular").ma;
+const ma_encode = @import("modular").ma_encode;
+const stream = @import("modular").stream;
+const transforms = @import("modular").transforms;
+const enc_transforms = @import("modular").enc_transforms;
 const enc_patches = @import("../patches/enc_patches.zig");
 const patches_mod = @import("../patches/dictionary.zig");
-const fields_ext = @import("../header/fields_ext.zig");
+const fields_ext = @import("headers").fields_ext;
 const lossy_mod = @import("../vardct/lossy.zig");
 
 const pixel_mod = @import("pixel.zig");
@@ -46,7 +46,7 @@ const Channel = image_mod.Channel;
 const Token = ma_encode.Token;
 const ImageMetadata = metadata_mod.ImageMetadata;
 const FrameHeader = frame_mod.FrameHeader;
-const float_convert = @import("../base/float_convert.zig");
+const float_convert = @import("bits").float_convert;
 
 pub const EncodeError = error{
     UnsupportedBitDepth,

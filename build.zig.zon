@@ -4,16 +4,32 @@
     .fingerprint = 0x19e349691dcf9d1a,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .brotli = .{
-            .url = "https://github.com/rm-netsu/zig-brotli/archive/8f4ae0e4bd1c7e019a863b6e6de304c98bf63644.tar.gz",
-            .hash = "brotli-0.9.0-OU5UeFpqCgBnsB9bgAFKJUznHDooPj1Pnsj4NXoBm6cn",
+        .modular = .{
+            .path = "modules/modular",
+        },
+        .bits = .{
+            .path = "modules/bits",
+        },
+        .entropy = .{
+            .path = "modules/entropy",
+        },
+        .headers = .{
+            .path = "modules/headers",
         },
         .bitio = .{
             .url = "git+https://github.com/rm-netsu/zig-bitio.git?ref=v0.2.0#3a0dd6dbe2c5ace0c21d19199bcfa20624af1b0f",
             .hash = "bitio-0.2.0-Zz2ew1IjAgCgZG0Uih2AmsPQzsGNBWGGWzSMIM0N4lCk",
         },
+        .brotli = .{
+            .url = "https://github.com/rm-netsu/zig-brotli/archive/8f4ae0e4bd1c7e019a863b6e6de304c98bf63644.tar.gz",
+            .hash = "brotli-0.9.0-OU5UeFpqCgBnsB9bgAFKJUznHDooPj1Pnsj4NXoBm6cn",
+        },
     },
     .paths = .{
+        "modules/modular",
+        "modules/bits",
+        "modules/entropy",
+        "modules/headers",
         "build.zig",
         "build.zig.zon",
         "src",

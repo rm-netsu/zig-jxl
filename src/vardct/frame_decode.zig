@@ -7,21 +7,21 @@
 //! with dimensions, sampling factors, quant tables and coefficients.
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const fields = @import("../base/fields.zig");
-const fields_ext = @import("../header/fields_ext.zig");
+const bit_io = @import("bits").bit_io;
+const fields = @import("bits").fields;
+const fields_ext = @import("headers").fields_ext;
 
-const size_mod = @import("../header/size.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
-const icc_mod = @import("../header/icc.zig");
+const size_mod = @import("headers").size;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
+const icc_mod = @import("headers").icc;
 
-const stream = @import("../modular/stream.zig");
-const image_mod = @import("../modular/image.zig");
-const dec_ans = @import("../entropy/dec_ans.zig");
-const ma = @import("../modular/ma.zig");
-const transforms = @import("../modular/transforms.zig");
+const stream = @import("modular").stream;
+const image_mod = @import("modular").image;
+const dec_ans = @import("entropy").dec_ans;
+const ma = @import("modular").ma;
+const transforms = @import("modular").transforms;
 
 const jd = @import("../jpeg/jpeg_data.zig");
 

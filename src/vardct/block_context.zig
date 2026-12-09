@@ -3,11 +3,11 @@
 //! DecodeBlockCtxMap / `enc_context_map.cc` EncodeBlockCtxMap).
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const fields = @import("../base/fields.zig");
-const common = @import("../modular/common.zig");
-const enc_context_map = @import("../entropy/enc_context_map.zig");
-const dec_ans = @import("../entropy/dec_ans.zig");
+const bit_io = @import("bits").bit_io;
+const fields = @import("bits").fields;
+const common = @import("modular").common;
+const enc_context_map = @import("entropy").enc_context_map;
+const dec_ans = @import("entropy").dec_ans;
 
 const BitReader = bit_io.BitReader;
 const BitWriter = bit_io.BitWriter;

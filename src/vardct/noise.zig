@@ -25,8 +25,8 @@
 //! correlation carried by the DC-level chroma-from-luma ratios.
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const nlee = @import("../base/nlee.zig");
+const bit_io = @import("bits").bit_io;
+const nlee = @import("bits").nlee;
 const opsin_mod = @import("opsin.zig");
 
 const BitReader = bit_io.BitReader;

@@ -3,10 +3,10 @@
 //! against decodeHistograms/ANSSymbolReader.
 
 const std = @import("std");
-const ans_common = @import("../entropy/ans_common.zig");
-const enc_ans = @import("../entropy/enc_ans.zig");
-const dec_ans = @import("../entropy/dec_ans.zig");
-const bit_io = @import("../base/bit_io.zig");
+const ans_common = @import("entropy").ans_common;
+const enc_ans = @import("entropy").enc_ans;
+const dec_ans = @import("entropy").dec_ans;
+const bit_io = @import("bits").bit_io;
 
 const Allocator = std.mem.Allocator;
 const BitWriter = bit_io.BitWriter;

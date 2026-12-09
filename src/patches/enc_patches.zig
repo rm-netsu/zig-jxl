@@ -17,11 +17,11 @@
 
 const std = @import("std");
 
-const common = @import("../modular/common.zig");
+const common = @import("modular").common;
 const patches_mod = @import("dictionary.zig");
-const float_convert = @import("../base/float_convert.zig");
-const bit_io = @import("../base/bit_io.zig");
-const fields_ext = @import("../header/fields_ext.zig");
+const float_convert = @import("bits").float_convert;
+const bit_io = @import("bits").bit_io;
+const fields_ext = @import("headers").fields_ext;
 
 const Allocator = std.mem.Allocator;
 const pixel_type = common.pixel_type;

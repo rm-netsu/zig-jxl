@@ -4,6 +4,35 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // jxl-bits: bit-level I/O (over bitio) and field coders (leaf package).
+    const bits_dep = b.dependency("bits", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const bits_mod = bits_dep.module("jxl-bits");
+
+    // jxl-entropy: ANS + prefix-coding stack (depends on jxl-bits).
+    const entropy_dep = b.dependency("entropy", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const entropy_mod = entropy_dep.module("jxl-entropy");
+
+    // jxl-modular: MA trees, predictors, transforms, group streams.
+    const modular_dep = b.dependency("modular", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const modular_mod = modular_dep.module("jxl-modular");
+
+    // jxl-headers: codestream headers + container + ICC (depends on
+    // jxl-bits + jxl-entropy + brotli).
+    const headers_dep = b.dependency("headers", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const headers_mod = headers_dep.module("jxl-headers");
+
     // brotli-zig: full native Zig Brotli (RFC 7932) implementation, used for
     // the `jbrd` payload (real Brotli compression/decompression, replacing
     // the previous stored-meta-block-only stub).
@@ -21,6 +50,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    lib_mod.addImport("bits", bits_mod);
+    lib_mod.addImport("entropy", entropy_mod);
+    lib_mod.addImport("modular", modular_mod);
+    lib_mod.addImport("headers", headers_mod);
     lib_mod.addImport("brotli", brotli_mod);
     lib_mod.addImport("bitio", bitio_mod);
 

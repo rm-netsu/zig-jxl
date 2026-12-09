@@ -5,8 +5,8 @@
 //! raw APP/COM/inter-marker/tail data].
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const fields = @import("../base/fields.zig");
+const bit_io = @import("bits").bit_io;
+const fields = @import("bits").fields;
 const jd = @import("jpeg_data.zig");
 const brotli = @import("brotli.zig");
 

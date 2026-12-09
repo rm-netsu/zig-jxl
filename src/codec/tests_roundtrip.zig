@@ -4,7 +4,7 @@ const std = @import("std");
 const pixel_mod = @import("pixel.zig");
 const encoder = @import("encoder.zig");
 const decoder = @import("decoder.zig");
-const bit_io = @import("../base/bit_io.zig");
+const bit_io = @import("bits").bit_io;
 
 const Allocator = std.mem.Allocator;
 const PixelBuffer = pixel_mod.PixelBuffer;

@@ -51,19 +51,29 @@ points.
 ## Layout
 
 ```
+modules/     self-contained packages, one per layer (each has its README)
+  bits/      PACKAGE jxl-bits: bit-level I/O (over the bitio package), field
+             coders, fast math, hybrid uint (leaf, no codec deps; see its
+             README)
+  entropy/   PACKAGE jxl-entropy: ANS + prefix-code stack: histograms,
+             clustering, context map, LZ77 — port of
+             enc_ans/dec_ans/dec_huffman/... (deps: jxl-bits; see its README)
+  modular/   PACKAGE jxl-modular: MA trees, predictors, modular stream
+             encode/decode, transforms: RCT/Palette/Squeeze forward AND
+             inverse (enc_transforms.zig ports enc_rct/enc_palette/
+             enc_squeeze.cc and the enc_modular transform-selection
+             heuristics; see its README)
+  headers/   PACKAGE jxl-headers: codestream headers — SizeHeader,
+             ImageMetadata (incl. animation), ColorEncoding, FrameHeader
+             (incl. YCbCrChromaSubsampling, blending info, animation
+             frames, LoopFilter), TOC (incl. section permutations),
+             container format, ICC profile codec (decode + encode:
+             predictICC/writeICC) and the Lehmer-coded permutation codec
+             shared with the TOC and VarDCT (deps: jxl-bits + jxl-entropy
+             + brotli; see its README)
 src/
-  base/      bit-level I/O, field coders (vendored port of libjxl base)
-  entropy/   ANS + prefix-code stack: histograms, clustering, context map,
-             LZ77 (encode: RLE/LZ77/optimal, decode: window + special
-             distances) — vendored port of enc_ans/dec_ans/dec_huffman/...
-  modular/   MA trees, predictors, modular stream encode/decode,
-             transforms: RCT/Palette/Squeeze forward AND inverse
-             (enc_transforms.zig ports enc_rct/enc_palette/enc_squeeze.cc
-             and the enc_modular transform-selection heuristics)
-  header/    SizeHeader, ImageMetadata (incl. animation), ColorEncoding,
-             FrameHeader (incl. YCbCrChromaSubsampling, blending info,
-             animation frames, LoopFilter), TOC, container,
-             ICC profile codec (decode + encode: predictICC/writeICC)
+  tests_icc.zig  ICC integration tests (validated against libjxl-produced
+             profiles, jpeg/vardct/codec roundtrips)
   vardct/    JPEG-transcode VarDCT frames: quantizer params, RAW quant tables,
              block context map, coefficient orders (decode of custom
              Lehmer-coded orders + the encoder-side ComputeCoeffOrder
@@ -98,8 +108,9 @@ src/
 ## Build
 
 ```
-zig build            # library + jxltool
-zig build test       # 327 tests: headers, entropy, modular, roundtrips,
+zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
+                     # jxl-modular — каждый со своим `zig build test`)
+zig build test       # 222 tests: headers, codec, roundtrips,
                      # ICC codec, animations, ANS stress, JPEG parse/write,
                      # JPEG transcode (incl. CfL + coeff-order variants,
                      # Lehmer/ order roundtrips), float samples (PFM IO,
@@ -430,7 +441,7 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Testing
 
-`zig build test` runs 327 tests: unit tests per module plus image
+`zig build test` runs 222 tests (plus 26 + 22 + 65 in the jxl-bits / jxl-entropy / jxl-modular packages): unit tests per module plus image
 roundtrips (solid/gradient/noise × 8/16-bit × gray/RGB/alpha ×
 single/multi-group), float roundtrips (fp32/fp16, HDR-valued, gray/RGB,
 multi-group, responsive), ANS stress roundtrips (random token streams

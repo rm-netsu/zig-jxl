@@ -1,50 +1,48 @@
 //! JPEG XL lossless codec in Zig.
 //!
-//! Layout mirrors libjxl's source tree so the mapping stays obvious:
-//!   base/     - bit I/O, field coders (vendored)
-//!   entropy/  - ANS + prefix-coding stack (vendored)
-//!   modular/  - MA trees, predictors, stream encoding (vendored + glue)
-//!   header/   - codestream headers: SizeHeader .. TOC, container
+//! Layout mirrors libjxl's source tree so the mapping stays obvious.
+//! Three leaf layers live in their own packages (path dependencies,
+//! under modules/):
+//!   modules/bits/     - jxl-bits: bit I/O (over the bitio package), field
+//!                       coders, fast math
+//!   modules/entropy/  - jxl-entropy: ANS + prefix-coding stack (depends on
+//!                       jxl-bits)
+//!   modules/modular/  - jxl-modular: MA trees, predictors, transforms,
+//!                       group streams (depends on jxl-bits + jxl-entropy)
+//!   modules/headers/  - jxl-headers: codestream headers, container, ICC,
+//!                       Lehmer/permutation codec (depends on jxl-bits +
+//!                       jxl-entropy + brotli)
+//! The remaining layers are part of this package:
 //!   codec/    - pixel buffers, frame encoder/decoder
+//!   vardct/   - VarDCT (lossy) path
+//!   jpeg/     - JPEG bitstream reconstruction (uses brotli)
 //!   pnm.zig   - PNM (P5/P6) image input/output
 //!   main.zig  - CLI front-end
 
 const std = @import("std");
 
-pub const base = @import("base/bit_io.zig");
-pub const bits = @import("base/bits.zig");
-pub const fields = @import("base/fields.zig");
-pub const float_convert = @import("base/float_convert.zig");
-pub const nlee = @import("base/nlee.zig");
-pub const entropy = struct {
-    pub const ans_common = @import("entropy/ans_common.zig");
-    pub const enc_ans = @import("entropy/enc_ans.zig");
-    pub const dec_ans = @import("entropy/dec_ans.zig");
-    pub const rans = @import("entropy/rans.zig");
-    pub const dec_huffman = @import("entropy/dec_huffman.zig");
-};
-pub const modular = struct {
-    pub const common = @import("modular/common.zig");
-    pub const options = @import("modular/options.zig");
-    pub const image = @import("modular/image.zig");
-    pub const ma = @import("modular/ma.zig");
-    pub const ma_encode = @import("modular/ma_encode.zig");
-    pub const context_predict = @import("modular/context_predict.zig");
-    pub const stream = @import("modular/stream.zig");
-    pub const transforms = @import("modular/transforms.zig");
-    pub const enc_transforms = @import("modular/enc_transforms.zig");
-};
-pub const header = struct {
-    pub const fields_ext = @import("header/fields_ext.zig");
-    pub const size = @import("header/size.zig");
-    pub const color = @import("header/color.zig");
-    pub const metadata = @import("header/metadata.zig");
-    pub const frame = @import("header/frame.zig");
-    pub const toc = @import("header/toc.zig");
-    pub const container = @import("header/container.zig");
-    pub const icc = @import("header/icc.zig");
-    pub const enc_icc = @import("header/enc_icc.zig");
-};
+// --- jxl-bits package -----------------------------------------------------
+pub const bits_pkg = @import("bits");
+/// Legacy alias: `jxl.base.BitReader/.BitWriter` (was base/bit_io.zig).
+pub const base = bits_pkg.bit_io;
+pub const bit_io = bits_pkg.bit_io;
+pub const bits = bits_pkg.bits;
+pub const common = bits_pkg.common;
+pub const dither = bits_pkg.dither;
+pub const fast_math = bits_pkg.fast_math;
+pub const fields = bits_pkg.fields;
+pub const float_convert = bits_pkg.float_convert;
+pub const hybrid_uint = bits_pkg.hybrid_uint;
+pub const nlee = bits_pkg.nlee;
+
+// --- jxl-entropy package --------------------------------------------------
+pub const entropy = @import("entropy");
+
+// --- jxl-modular package --------------------------------------------------
+pub const modular = @import("modular");
+
+// --- jxl-headers package --------------------------------------------------
+pub const header = @import("headers");
 pub const codec = struct {
     pub const pixel = @import("codec/pixel.zig");
     pub const encoder = @import("codec/encoder.zig");
@@ -78,46 +76,11 @@ pub const pnm = @import("pnm.zig");
 
 test {
     std.testing.refAllDecls(@This());
-    _ = @import("base/bits.zig");
-    _ = @import("base/bit_io.zig");
-    _ = @import("base/fields.zig");
-    _ = @import("base/fast_math.zig");
-    _ = @import("entropy/ans_common.zig");
-    _ = @import("entropy/enc_ans.zig");
-    _ = @import("entropy/dec_ans.zig");
-    _ = @import("entropy/rans.zig");
-    _ = @import("entropy/enc_cluster.zig");
-    _ = @import("entropy/enc_context_map.zig");
-    _ = @import("entropy/enc_huffman.zig");
-    _ = @import("entropy/dec_huffman.zig");
-    _ = @import("entropy/enc_lz77.zig");
-    _ = @import("modular/common.zig");
-    _ = @import("modular/hybrid_uint.zig");
-    _ = @import("modular/prefix_code.zig");
-    _ = @import("modular/symbol_reader.zig");
-    _ = @import("modular/options.zig");
-    _ = @import("modular/image.zig");
-    _ = @import("modular/rng.zig");
-    _ = @import("modular/context_predict.zig");
-    _ = @import("modular/ma.zig");
-    _ = @import("modular/ma_encode.zig");
-    _ = @import("modular/stream.zig");
-    _ = @import("modular/transforms.zig");
-    _ = @import("base/float_convert.zig");
-    _ = @import("base/dither.zig");
-    _ = @import("base/nlee.zig");
-    _ = @import("modular/enc_transforms.zig");
-    _ = @import("modular/tests_group_palette.zig");
-    _ = @import("header/fields_ext.zig");
-    _ = @import("header/size.zig");
-    _ = @import("header/color.zig");
-    _ = @import("header/metadata.zig");
-    _ = @import("header/frame.zig");
-    _ = @import("header/toc.zig");
-    _ = @import("header/container.zig");
-    _ = @import("header/icc.zig");
-    _ = @import("header/enc_icc.zig");
-    _ = @import("header/tests_icc.zig");
+    _ = @import("bits");
+    _ = @import("entropy");
+    _ = @import("modular");
+    _ = @import("headers");
+    _ = @import("tests_icc.zig");
     _ = @import("codec/pixel.zig");
     _ = @import("codec/tests_roundtrip.zig");
     _ = @import("codec/tests_ans_stress.zig");

@@ -9,11 +9,11 @@ const std = @import("std");
 const pixel_mod = @import("../codec/pixel.zig");
 const encoder = @import("../codec/encoder.zig");
 const decoder = @import("../codec/decoder.zig");
-const bit_io = @import("../base/bit_io.zig");
-const size_mod = @import("../header/size.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const container_mod = @import("../header/container.zig");
+const bit_io = @import("bits").bit_io;
+const size_mod = @import("headers").size;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const container_mod = @import("headers").container;
 
 const Allocator = std.mem.Allocator;
 const PixelBuffer = pixel_mod.PixelBuffer;
@@ -197,13 +197,13 @@ fn parseFrames(
         });
         if (fh.is_last) break;
         // Skip this frame's sections: TOC + payload.
-        const fd = @import("../modular/stream.zig").FrameDim.init(
+        const fd = @import("modular").stream.FrameDim.init(
             if (fh.custom_size_or_origin) fh.frame_size_x else sh.xsizeOf(),
             if (fh.custom_size_or_origin) fh.frame_size_y else sh.ysizeOf(),
             fh.group_size_shift,
             1,
         );
-        const toc_mod = @import("../header/toc.zig");
+        const toc_mod = @import("headers").toc;
         const num_toc = toc_mod.numTocEntries(
             fd.num_groups,
             fd.num_dc_groups,

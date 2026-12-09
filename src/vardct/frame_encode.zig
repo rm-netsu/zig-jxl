@@ -18,25 +18,25 @@
 //! `djxl` decodes it both to pixels and back to the original JPEG bytes.
 
 const std = @import("std");
-const bits = @import("../base/bits.zig");
-const bit_io = @import("../base/bit_io.zig");
-const fields = @import("../base/fields.zig");
-const fields_ext = @import("../header/fields_ext.zig");
+const bits = @import("bits").bits;
+const bit_io = @import("bits").bit_io;
+const fields = @import("bits").fields;
+const fields_ext = @import("headers").fields_ext;
 
-const size_mod = @import("../header/size.zig");
-const color_mod = @import("../header/color.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
+const size_mod = @import("headers").size;
+const color_mod = @import("headers").color;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
 
-const stream = @import("../modular/stream.zig");
-const image_mod = @import("../modular/image.zig");
-const options = @import("../modular/options.zig");
-const ma = @import("../modular/ma.zig");
-const enc_icc = @import("../header/enc_icc.zig");
-const ma_encode = @import("../modular/ma_encode.zig");
-const context_predict = @import("../modular/context_predict.zig");
-const enc_ans = @import("../entropy/enc_ans.zig");
+const stream = @import("modular").stream;
+const image_mod = @import("modular").image;
+const options = @import("modular").options;
+const ma = @import("modular").ma;
+const enc_icc = @import("headers").enc_icc;
+const ma_encode = @import("modular").ma_encode;
+const context_predict = @import("modular").context_predict;
+const enc_ans = @import("entropy").enc_ans;
 
 const jd = @import("../jpeg/jpeg_data.zig");
 

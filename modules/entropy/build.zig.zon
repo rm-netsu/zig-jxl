@@ -1,0 +1,16 @@
+.{
+    .name = .jxl_entropy,
+    .version = "0.5.0",
+    .fingerprint = 0x694a36e550aee75d,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .bits = .{
+            .path = "../bits",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

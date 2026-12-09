@@ -19,16 +19,16 @@
 
 const std = @import("std");
 
-const bit_io = @import("../base/bit_io.zig");
-const size_mod = @import("../header/size.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
-const container_mod = @import("../header/container.zig");
-const icc_mod = @import("../header/icc.zig");
+const bit_io = @import("bits").bit_io;
+const size_mod = @import("headers").size;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
+const container_mod = @import("headers").container;
+const icc_mod = @import("headers").icc;
 
-const image_mod = @import("../modular/image.zig");
-const stream = @import("../modular/stream.zig");
+const image_mod = @import("modular").image;
+const stream = @import("modular").stream;
 const decoder = @import("decoder.zig");
 const pixel_mod = @import("pixel.zig");
 const patches_mod = @import("../patches/dictionary.zig");

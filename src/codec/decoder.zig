@@ -5,25 +5,25 @@
 //! (empty for transform-free modular), AC groups.
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const float_convert = @import("../base/float_convert.zig");
-const dither = @import("../base/dither.zig");
-const nlee = @import("../base/nlee.zig");
+const bit_io = @import("bits").bit_io;
+const float_convert = @import("bits").float_convert;
+const dither = @import("bits").dither;
+const nlee = @import("bits").nlee;
 
-const size_mod = @import("../header/size.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
-const container_mod = @import("../header/container.zig");
-const icc_mod = @import("../header/icc.zig");
+const size_mod = @import("headers").size;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
+const container_mod = @import("headers").container;
+const icc_mod = @import("headers").icc;
 
-const dec_ans = @import("../entropy/dec_ans.zig");
-const modular_common = @import("../modular/common.zig");
-const image_mod = @import("../modular/image.zig");
-const transforms = @import("../modular/transforms.zig");
-const context_predict = @import("../modular/context_predict.zig");
-const ma = @import("../modular/ma.zig");
-const stream = @import("../modular/stream.zig");
+const dec_ans = @import("entropy").dec_ans;
+const modular_common = @import("modular").common;
+const image_mod = @import("modular").image;
+const transforms = @import("modular").transforms;
+const context_predict = @import("modular").context_predict;
+const ma = @import("modular").ma;
+const stream = @import("modular").stream;
 const patches_mod = @import("../patches/dictionary.zig");
 const lossy_mod = @import("../vardct/lossy.zig");
 const opsin_mod = @import("../vardct/opsin.zig");

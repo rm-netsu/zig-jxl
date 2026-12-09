@@ -15,9 +15,9 @@ const reader = @import("reader.zig");
 const writer = @import("writer.zig");
 const jbrd = @import("jbrd.zig");
 
-const container_mod = @import("../header/container.zig");
-const bit_io = @import("../base/bit_io.zig");
-const icc_mod = @import("../header/icc.zig");
+const container_mod = @import("headers").container;
+const bit_io = @import("bits").bit_io;
+const icc_mod = @import("headers").icc;
 const frame_encode = @import("../vardct/frame_encode.zig");
 const frame_decode = @import("../vardct/frame_decode.zig");
 

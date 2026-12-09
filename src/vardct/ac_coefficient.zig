@@ -4,10 +4,10 @@
 //! uses; larger strategies are rejected by the caller).
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
-const common = @import("../modular/common.zig");
-const dec_ans = @import("../entropy/dec_ans.zig");
-const ma_encode = @import("../modular/ma_encode.zig");
+const bit_io = @import("bits").bit_io;
+const common = @import("modular").common;
+const dec_ans = @import("entropy").dec_ans;
+const ma_encode = @import("modular").ma_encode;
 
 const block_context = @import("block_context.zig");
 

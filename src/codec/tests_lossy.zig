@@ -4,13 +4,13 @@ const std = @import("std");
 const pixel_mod = @import("pixel.zig");
 const encoder = @import("encoder.zig");
 const decoder = @import("decoder.zig");
-const bit_io = @import("../base/bit_io.zig");
-const container_mod = @import("../header/container.zig");
-const size_mod = @import("../header/size.zig");
-const metadata_mod = @import("../header/metadata.zig");
-const frame_mod = @import("../header/frame.zig");
-const toc_mod = @import("../header/toc.zig");
-const stream = @import("../modular/stream.zig");
+const bit_io = @import("bits").bit_io;
+const container_mod = @import("headers").container;
+const size_mod = @import("headers").size;
+const metadata_mod = @import("headers").metadata;
+const frame_mod = @import("headers").frame;
+const toc_mod = @import("headers").toc;
+const stream = @import("modular").stream;
 
 const Allocator = std.mem.Allocator;
 const PixelBuffer = pixel_mod.PixelBuffer;
@@ -89,7 +89,7 @@ fn frameInfos(allocator: Allocator, bytes: []const u8) !std.ArrayList(FrameInfo)
     var ctd = metadata_mod.CustomTransformData{};
     try ctd.read(&br, metadata.xyb_encoded);
     if (metadata.color_encoding.want_icc) {
-        const icc = try @import("../header/icc.zig").readICC(allocator, &br);
+        const icc = try @import("headers").icc.readICC(allocator, &br);
         allocator.free(icc);
     }
     try br.jumpToByteBoundary();

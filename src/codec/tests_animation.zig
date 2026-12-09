@@ -1,7 +1,7 @@
 //! Animation encode/decode roundtrip tests.
 
 const std = @import("std");
-const bit_io = @import("../base/bit_io.zig");
+const bit_io = @import("bits").bit_io;
 const pixel_mod = @import("pixel.zig");
 const encoder = @import("encoder.zig");
 const animation = @import("animation.zig");

@@ -15,7 +15,7 @@
 //! so a multi-block strategy marks every covered position.
 
 const std = @import("std");
-const bits = @import("../base/bits.zig");
+const bits = @import("bits").bits;
 
 /// Raw strategy types, `AcStrategyType` (libjxl enum order — the raw
 /// value is what the ACMetadata stream carries).
