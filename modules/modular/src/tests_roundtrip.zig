@@ -1,9 +1,9 @@
-//! Интеграционные тесты: полный цикл «обучение дерева -> энтропийное
-//! кодирование -> битстрим -> декодирование дерева -> декодирование канала»
-//! и round-trip отдельных конфигураций (WP-only, offset+multiplier).
+//! Integration tests: the full cycle "tree training -> entropy coding ->
+//! bitstream -> tree decoding -> channel decoding" and round trips of
+//! individual configurations (WP-only, offset+multiplier).
 //!
-//! Энтропийный слой: Brotli-совместимые prefix-коды из prefix_code.zig
-//! (без ANS/LZ77 — они вне объёма порта).
+//! Entropy layer: Brotli-compatible prefix codes from prefix_code.zig
+//! (no ANS/LZ77 — those are out of the port scope).
 
 const std = @import("std");
 const testing = std.testing;
@@ -31,7 +31,7 @@ const Predictor = options.Predictor;
 const W = 24;
 const H = 16;
 
-/// Детерминированное тестовое «изображение»: плавный градиент + шум.
+/// Deterministic test "image": a smooth gradient plus noise.
 fn makeTestChannel(gpa: Allocator) !image_mod.Channel {
     var ch = try image_mod.Channel.create(gpa, W, H, 0, 0);
     errdefer ch.deinit();
@@ -50,11 +50,11 @@ fn makeTestChannel(gpa: Allocator) !image_mod.Channel {
     return ch;
 }
 
-/// Символьный энкодер поверх prefix-кода: пишет (символ, доп. биты) для
-/// гибридной uint-конфигурации.
+/// Symbol encoder on top of a prefix code: writes (symbol, extra bits) for
+/// the hybrid uint configuration.
 const SymbolEncoder = struct {
-    lengths: []u8, // длины кодов символов
-    codes: []u32, // канонические коды
+    lengths: []u8, // symbol code lengths
+    codes: []u32, // canonical codes
 
     fn init(gpa: Allocator, freqs: []const u32) !SymbolEncoder {
         const lengths = try gpa.alloc(u8, freqs.len);
@@ -78,8 +78,8 @@ const SymbolEncoder = struct {
     }
 };
 
-/// Кодирует канал деревом (общий путь enc_encoding.cc): предсказание по
-/// дереву (+WP), вычет, PackSigned(residual / multiplier).
+/// Encodes a channel with a tree (the common path of enc_encoding.cc):
+/// tree (+WP) prediction, residual, PackSigned(residual / multiplier).
 fn encodeChannelWithTree(
     gpa: Allocator,
     ch: *const image_mod.Channel,
@@ -125,8 +125,8 @@ fn encodeChannelWithTree(
     }
 }
 
-/// Декодирует канал деревом (общий путь encoding.cc): make_pixel(v) =
-/// unpackSigned(v) * multiplier + guess.
+/// Decodes a channel with a tree (the common path of encoding.cc):
+/// make_pixel(v) = unpackSigned(v) * multiplier + guess.
 fn decodeChannelWithTree(
     gpa: Allocator,
     ch: *image_mod.Channel,
@@ -173,9 +173,9 @@ fn decodeChannelWithTree(
     }
 }
 
-/// Собирает по токенам частоты uint-символов (после гибридного кодирования).
+/// Collects uint symbol frequencies from the tokens (after hybrid encoding).
 fn tokenSymbolFreqs(gpa: Allocator, tokens: []const ma_encode.Token, cfg: hybrid_uint.HybridUintConfig, num_contexts: usize) ![]u32 {
-    // Один общий histogram (context_map тривиальный).
+    // One shared histogram (trivial context_map).
     _ = num_contexts;
     var max_sym: usize = 0;
     var encs = try gpa.alloc(hybrid_uint.HybridUintConfig.Token, tokens.len);
@@ -190,7 +190,7 @@ fn tokenSymbolFreqs(gpa: Allocator, tokens: []const ma_encode.Token, cfg: hybrid
     return freqs;
 }
 
-test "round trip: обученное дерево (.variable) через битстрим" {
+test "round trip: trained tree (.variable) through the bitstream" {
     const gpa = testing.allocator;
 
     var img = image_mod.Image.create(gpa);
@@ -202,7 +202,7 @@ test "round trip: обученное дерево (.variable) через бит�
     const ch = &img.channels.items[0];
     const wp_header = context_predict.weighted.Header{};
 
-    // --- Обучение дерева ---
+    // --- Tree training ---
     var opts = options.ModularOptions{};
     var ts = ma_encode.TreeSamples.init(gpa);
     defer ts.deinit();
@@ -250,28 +250,28 @@ test "round trip: обученное дерево (.variable) через бит�
     defer learn_tree.deinit(gpa);
     try ma_encode.computeBestTree(gpa, &ts, opts.splitting_heuristics_node_threshold, &.{}, .{ .{ 0, 1 }, .{ 0, 1 } }, opts.fast_decode_multiplier, &learn_tree);
     try testing.expect(ma.validateTree(gpa, learn_tree.items));
-    // Дерево обучилось: больше одного узла (иначе тест бессмысленный).
+    // The tree was trained: more than one node (otherwise the test is pointless).
     try testing.expect(learn_tree.items.len > 1);
 
-    // --- Токенизация дерева ---
+    // --- Tree tokenization ---
     var tree_tokens: std.ArrayList(ma_encode.Token) = .empty;
     defer tree_tokens.deinit(gpa);
     var decoder_tree = ma.Tree.empty;
     defer decoder_tree.deinit(gpa);
     try ma_encode.tokenizeTree(gpa, learn_tree.items, &tree_tokens, &decoder_tree);
 
-    // --- Кодирование канала ---
+    // --- Channel encoding ---
     var chan_tokens: std.ArrayList(ma_encode.Token) = .empty;
     defer chan_tokens.deinit(gpa);
     try encodeChannelWithTree(gpa, ch, &img, 0, learn_tree.items, &wp_header, &chan_tokens);
     try testing.expectEqual(@as(usize, W * H), chan_tokens.items.len);
 
-    // --- Энтропийное кодирование ---
+    // --- Entropy coding ---
     const cfg = hybrid_uint.HybridUintConfig.init(4, 2, 0);
     var w = BitWriter.init(gpa);
     defer w.deinit();
 
-    // Дерево: 6 контекстов -> один histogram.
+    // Tree: 6 contexts -> one histogram.
     {
         const freqs = try tokenSymbolFreqs(gpa, tree_tokens.items, cfg, ma.kNumTreeContexts);
         defer gpa.free(freqs);
@@ -282,7 +282,7 @@ test "round trip: обученное дерево (.variable) через бит�
             try enc.writeToken(&w, t.value, cfg);
         }
     }
-    // Канал: контексты листьев -> один histogram.
+    // Channel: leaf contexts -> one histogram.
     {
         const freqs = try tokenSymbolFreqs(gpa, chan_tokens.items, cfg, 16);
         defer gpa.free(freqs);
@@ -297,7 +297,7 @@ test "round trip: обученное дерево (.variable) через бит�
     const bytes = try w.takeBytes();
     defer gpa.free(bytes);
 
-    // --- Декодирование ---
+    // --- Decoding ---
     var br = BitReader.init(bytes);
     var tree_codes = [_]symbol_reader.PrefixCode{.{ .uint_config = cfg }};
     const tree_alphabet = blk: {
@@ -311,7 +311,7 @@ test "round trip: обученное дерево (.variable) через бит�
     var decoded_tree = ma.Tree.empty;
     defer decoded_tree.deinit(gpa);
     try ma.decodeTree(&br, &tree_reader, &decoded_tree, gpa, 1 << 20);
-    // Дерево совпадает с тем, что выдал TokenizeTree.
+    // The tree matches what TokenizeTree produced.
     try testing.expectEqual(decoder_tree.items.len, decoded_tree.items.len);
     for (decoder_tree.items, decoded_tree.items) |a, b| {
         try testing.expectEqual(a.property, b.property);
@@ -339,7 +339,7 @@ test "round trip: обученное дерево (.variable) через бит�
     try out_img.channels.append(gpa, out_ch);
     try decodeChannelWithTree(gpa, &out_ch, &out_img, 0, decoded_tree.items, &wp_header, &chan_reader, &br);
 
-    // Пиксели совпали.
+    // Pixels match.
     for (0..H) |y| {
         for (0..W) |x| {
             try testing.expectEqual(ch.row(y)[x], out_ch.row(y)[x]);
@@ -350,7 +350,7 @@ test "round trip: обученное дерево (.variable) через бит�
     tree_codes[0].deinit(gpa);
 }
 
-test "round trip: WP-only (одиночный лист Weighted)" {
+test "round trip: WP-only (single Weighted leaf)" {
     const gpa = testing.allocator;
 
     var ch = try makeTestChannel(gpa);
@@ -360,11 +360,11 @@ test "round trip: WP-only (одиночный лист Weighted)" {
 
     var tokens: std.ArrayList(ma_encode.Token) = .empty;
     defer tokens.deinit(gpa);
-    // img с одним каналом (для интерфейса precomputeReferences).
+    // img with a single channel (for the precomputeReferences interface).
     var img = image_mod.Image.create(gpa);
     defer img.deinit();
     var ch_copy = try image_mod.Channel.create(gpa, W, H, 0, 0);
-    // Владение ch_copy передаётся img (deinit у img освободит плоскость).
+    // Ownership of ch_copy is transferred to img (img.deinit frees the plane).
     for (0..H) |y| @memcpy(ch_copy.row(y), ch.row(y));
     try img.channels.append(gpa, ch_copy);
     try encodeChannelWithTree(gpa, &ch_copy, &img, 0, &tree, &wp_header, &tokens);
@@ -407,10 +407,10 @@ test "round trip: WP-only (одиночный лист Weighted)" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "round trip: offset и multiplier в листе дерева" {
+test "round trip: offset and multiplier in a tree leaf" {
     const gpa = testing.allocator;
 
-    // Канал, где v = left + 10 + 2*k (k мал) — вычеты кратны 2.
+    // A channel where v = left + 10 + 2*k (k small) — residuals are even.
     var ch = try image_mod.Channel.create(gpa, W, H, 0, 0);
     var r = rng_mod.Rng.init(7);
     for (0..H) |y| {
@@ -422,8 +422,8 @@ test "round trip: offset и multiplier в листе дерева" {
         }
     }
     const wp_header = context_predict.weighted.Header{};
-    // Дерево: лист Left, offset 10, multiplier 2. (Лист для декодера:
-    // property=-1, lchild=0 — id контекста.)
+    // Tree: leaf Left, offset 10, multiplier 2. (Leaf for the decoder:
+    // property=-1, lchild=0 — the context id.)
     const tree = [_]ma.PropertyDecisionNode{ma.PropertyDecisionNode.leaf(.left, 10, 2)};
 
     var tokens: std.ArrayList(ma_encode.Token) = .empty;
@@ -448,7 +448,7 @@ test "round trip: offset и multiplier в листе дерева" {
     const bytes = try w.takeBytes();
     defer gpa.free(bytes);
 
-    // Дерево кодируем mock-ридером (в этом тесте проверяется только канал).
+    // The tree is encoded with the mock reader (this test only checks the channel).
     var br = BitReader.init(bytes);
     var codes = [_]symbol_reader.PrefixCode{.{ .uint_config = cfg }};
     defer codes[0].deinit(gpa);
@@ -471,11 +471,11 @@ test "round trip: offset и multiplier в листе дерева" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "NEC-путь совпадает с общим путём предсказания" {
+test "NEC path matches the general prediction path" {
     const gpa = testing.allocator;
     var ch = try makeTestChannel(gpa);
     defer ch.deinit();
-    // Дерево из трёх узлов: расщепление по свойству 9 (локальный градиент).
+    // A three-node tree: split on property 9 (local gradient).
     const tree = [_]ma.PropertyDecisionNode{
         ma.PropertyDecisionNode.split(9, 2, 1, 3),
         ma.PropertyDecisionNode.leaf(.gradient, 0, 1),

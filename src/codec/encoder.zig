@@ -30,8 +30,8 @@ const ma_encode = @import("modular").ma_encode;
 const stream = @import("modular").stream;
 const transforms = @import("modular").transforms;
 const enc_transforms = @import("modular").enc_transforms;
-const enc_patches = @import("../patches/enc_patches.zig");
-const patches_mod = @import("../patches/dictionary.zig");
+const enc_patches = @import("patches").enc_patches;
+const patches_mod = @import("patches").dictionary;
 const fields_ext = @import("headers").fields_ext;
 const lossy_mod = @import("../vardct/lossy.zig");
 

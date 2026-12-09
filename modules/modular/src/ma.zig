@@ -1,8 +1,9 @@
-//! Порт `lib/jxl/modular/encoding/dec_ma.h` и `dec_ma.cc` — декодирование
-//! MA-деревьев (meta-adaptive context modeling) JPEG XL.
+//! Port of `lib/jxl/modular/encoding/dec_ma.h` and `dec_ma.cc` — decoding of
+//! MA trees (meta-adaptive context modeling) of JPEG XL.
 //!
-//! Дерево читается в BFS-порядке: свойство, затем для листа — предиктор,
-//! смещение и множитель, для внутреннего узла — порог splitval.
+//! The tree is read in BFS order: the property, then for a leaf — the
+//! predictor, offset and multiplier, for an internal node — the splitval
+//! threshold.
 
 const std = @import("std");
 const options = @import("options.zig");
@@ -13,10 +14,10 @@ const BitReader = @import("bits").bit_io.BitReader;
 pub const PropertyVal = options.PropertyVal;
 pub const Predictor = options.Predictor;
 
-/// Порт `PropertyDecisionNode` (dec_ma.h).
+/// Port of `PropertyDecisionNode` (dec_ma.h).
 pub const PropertyDecisionNode = struct {
     splitval: PropertyVal = 0,
-    /// -1: лист; иначе индекс свойства. lchild указывает на лист-узел.
+    /// -1: leaf; otherwise the property index. lchild points to the leaf node.
     property: i16 = -1,
     lchild: u32 = 0,
     rchild: u32 = 0,
@@ -37,7 +38,7 @@ pub const PropertyDecisionNode = struct {
         };
     }
 
-    /// PropertyDecisionNode::Split. При rchild == null берётся lchild + 1.
+    /// PropertyDecisionNode::Split. If rchild == null, lchild + 1 is used.
     pub fn split(p: i32, split_val: i32, lchild: u32, rchild_opt: ?u32) PropertyDecisionNode {
         const r = rchild_opt orelse (lchild + 1);
         return .{
@@ -52,10 +53,10 @@ pub const PropertyDecisionNode = struct {
     }
 };
 
-/// Порт `using Tree = std::vector<PropertyDecisionNode>`.
+/// Port of `using Tree = std::vector<PropertyDecisionNode>`.
 pub const Tree = std.ArrayList(PropertyDecisionNode);
 
-/// Порт `enum MATreeContext` (ma_common.h).
+/// Port of `enum MATreeContext` (ma_common.h).
 pub const MATreeContext = enum(usize) {
     split_val = 0,
     property = 1,
@@ -66,7 +67,7 @@ pub const MATreeContext = enum(usize) {
 };
 
 pub const kNumTreeContexts = 6;
-/// Порт `kMaxTreeSize` (ma_common.h).
+/// Port of `kMaxTreeSize` (ma_common.h).
 pub const kMaxTreeSize: usize = 1 << 22;
 
 const NextAction = enum { check_and_go_left, go_right, pop };
@@ -78,8 +79,8 @@ const WorkItem = struct {
     action: NextAction,
 };
 
-/// Порт `ValidateTree` (dec_ma.cc): проверка непротиворечивости диапазонов
-/// свойств и высоты дерева.
+/// Port of `ValidateTree` (dec_ma.cc): checks the consistency of property
+/// ranges and the tree height.
 pub fn validateTree(gpa: std.mem.Allocator, tree: []const PropertyDecisionNode) bool {
     if (tree.len == 0) return true;
 
@@ -161,8 +162,8 @@ pub fn validateTree(gpa: std.mem.Allocator, tree: []const PropertyDecisionNode) 
     return true;
 }
 
-/// Порт внутреннего `DecodeTree` (dec_ma.cc, анонимное пространство имён).
-/// `reader` — любой тип с методами:
+/// Port of the internal `DecodeTree` (dec_ma.cc, anonymous namespace).
+/// `reader` is any type with the methods:
 ///   readHybridUint(ctx: usize, br: *BitReader) u32
 ///   checkFinalState() bool
 ///   isPropertyContextDegenerate() bool
@@ -223,10 +224,10 @@ pub fn decodeTreeInner(
     if (!validateTree(gpa, tree.items)) return error.InvalidTree;
 }
 
-/// Порт внешнего `DecodeTree` (dec_ma.cc): проверка вырожденного кода,
-/// декодирование и финальная проверка состояния ридера.
-/// Сборка гистограмм (DecodeHistograms) — обязанность вызывающего кода:
-/// reader уже создан по кодам всех контекстов дерева.
+/// Port of the outer `DecodeTree` (dec_ma.cc): checks for a degenerate code,
+/// decodes, and performs the final check of the reader state.
+/// Building the histograms (DecodeHistograms) is the caller's responsibility:
+/// the reader has already been created from the codes of all tree contexts.
 pub fn decodeTree(
     br: *BitReader,
     reader: anytype,
@@ -240,19 +241,19 @@ pub fn decodeTree(
 }
 
 // ---------------------------------------------------------------------------
-// Тесты
+// Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 const MockSymbolReader = @import("symbol_reader.zig").MockSymbolReader;
 
-test "decodeTree: одиночный лист" {
+test "decodeTree: single leaf" {
     const gpa = testing.allocator;
-    // property=0 (лист), predictor=Gradient(5), offset=PackSigned(3)=6,
+    // property=0 (leaf), predictor=Gradient(5), offset=PackSigned(3)=6,
     // mul_log=2, mul_bits=1 -> multiplier = (1+1)<<2 = 8.
     const seqs = [_][]const u32{
-        &.{}, // split_val (не используется)
-        &.{0}, // property -> 0 = лист
+        &.{}, // split_val (unused)
+        &.{0}, // property -> 0 = leaf
         &.{5}, // predictor -> Gradient
         &.{6}, // offset
         &.{2}, // mul_log
@@ -272,12 +273,12 @@ test "decodeTree: одиночный лист" {
     try testing.expectEqual(@as(u32, 8), tree.items[0].multiplier);
 }
 
-test "decodeTree: дерево с одним расщеплением" {
+test "decodeTree: tree with a single split" {
     const gpa = testing.allocator;
-    // BFS: корень (property=0 -> свойство 0, splitval=10), потомки: лист, лист.
+    // BFS: root (property=0 -> property 0, splitval=10), children: leaf, leaf.
     const seqs = [_][]const u32{
         &.{common.packSigned(10)}, // split_val
-        &.{ 1, 0, 0 }, // property: корень -> 0; лист; лист
+        &.{ 1, 0, 0 }, // property: root -> 0; leaf; leaf
         &.{ 0, 1 }, // predictor: Zero; Left(1)
         &.{ 0, common.packSigned(-2) }, // offset: 0; -2
         &.{ 0, 3 }, // mul_log
@@ -291,21 +292,21 @@ test "decodeTree: дерево с одним расщеплением" {
     var br = BitReader.init(&.{});
     try decodeTree(&br, &reader, &tree, gpa, 1 << 20);
     try testing.expectEqual(@as(usize, 3), tree.items.len);
-    // Корень: внутренний узел, свойство 0, splitval 10, дети 1 и 2.
+    // Root: internal node, property 0, splitval 10, children 1 and 2.
     try testing.expectEqual(@as(i16, 0), tree.items[0].property);
     try testing.expectEqual(@as(i32, 10), tree.items[0].splitval);
     try testing.expectEqual(@as(u32, 1), tree.items[0].lchild);
     try testing.expectEqual(@as(u32, 2), tree.items[0].rchild);
-    // Первый декодированный лист: Zero (идёт в lchild).
+    // First decoded leaf: Zero (goes into lchild).
     try testing.expectEqual(@as(i16, -1), tree.items[1].property);
     try testing.expectEqual(Predictor.zero, tree.items[1].predictor);
-    // Второй лист: Left, offset -2, multiplier 8.
+    // Second leaf: Left, offset -2, multiplier 8.
     try testing.expectEqual(Predictor.left, tree.items[2].predictor);
     try testing.expectEqual(@as(i64, -2), tree.items[2].predictor_offset);
     try testing.expectEqual(@as(u32, 8), tree.items[2].multiplier);
 }
 
-test "decodeTree: некорректное свойство" {
+test "decodeTree: invalid property" {
     const gpa = testing.allocator;
     const seqs = [_][]const u32{
         &.{},
@@ -319,11 +320,11 @@ test "decodeTree: некорректное свойство" {
     try testing.expectError(error.InvalidTreeProperty, decodeTree(&br, &reader, &tree, gpa, 1 << 20));
 }
 
-test "decodeTree: некорректный предиктор" {
+test "decodeTree: invalid predictor" {
     const gpa = testing.allocator;
     const seqs = [_][]const u32{
         &.{},
-        &.{0}, // лист
+        &.{0}, // leaf
         &.{14}, // predictor 14 >= kNumModularPredictors
     };
     var reader = try MockSymbolReader.init(gpa, &seqs);
@@ -334,18 +335,18 @@ test "decodeTree: некорректный предиктор" {
     try testing.expectError(error.InvalidPredictor, decodeTree(&br, &reader, &tree, gpa, 1 << 20));
 }
 
-test "validateTree: противоречивые диапазоны отвергаются" {
-    // Дерево: корень property 0 splitval 0; lchild: property 0 splitval 0
-    // (диапазон слева [min, 0] -> splitval 0 недопустим: u <= v).
+test "validateTree: contradictory ranges are rejected" {
+    // Tree: root property 0 splitval 0; lchild: property 0 splitval 0
+    // (left range [min, 0] -> splitval 0 is invalid: u <= v).
     const tree = [_]PropertyDecisionNode{
         PropertyDecisionNode.split(0, 0, 1, 3),
-        PropertyDecisionNode.split(0, 0, 2, 2), // невалидно на левой ветке
+        PropertyDecisionNode.split(0, 0, 2, 2), // invalid on the left branch
         PropertyDecisionNode.leaf(.zero, 0, 1),
         PropertyDecisionNode.leaf(.zero, 0, 1),
     };
     try testing.expect(!validateTree(testing.allocator, &tree));
 
-    // Валидный вариант: на левой ветке splitval -1.
+    // Valid variant: splitval -1 on the left branch.
     const tree_ok = [_]PropertyDecisionNode{
         PropertyDecisionNode.split(0, 0, 1, 3),
         PropertyDecisionNode.split(0, 1, 2, 2),
@@ -355,7 +356,7 @@ test "validateTree: противоречивые диапазоны отверг
     try testing.expect(validateTree(testing.allocator, &tree_ok));
 }
 
-test "PropertyDecisionNode: split по умолчанию rchild = lchild + 1" {
+test "PropertyDecisionNode: split defaults rchild to lchild + 1" {
     const n = PropertyDecisionNode.split(3, 7, 5, null);
     try testing.expectEqual(@as(u32, 5), n.lchild);
     try testing.expectEqual(@as(u32, 6), n.rchild);

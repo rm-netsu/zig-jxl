@@ -1,0 +1,25 @@
+.{
+    .name = .jxl_patches,
+    .version = "0.5.0",
+    .fingerprint = 0x97701e2c6e49e33b,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .bits = .{
+            .path = "../bits",
+        },
+        .entropy = .{
+            .path = "../entropy",
+        },
+        .modular = .{
+            .path = "../modular",
+        },
+        .headers = .{
+            .path = "../headers",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

@@ -71,9 +71,15 @@ modules/     self-contained packages, one per layer (each has its README)
              predictICC/writeICC) and the Lehmer-coded permutation codec
              shared with the TOC and VarDCT (deps: jxl-bits + jxl-entropy
              + brotli; see its README)
+  patches/   PACKAGE jxl-patches: reference patches (spec §6.10.3) —
+             PatchDictionary deserialization and the encoder-side repeated-
+             fragment search + serialization (deps: jxl-bits + jxl-entropy
+             + jxl-modular + jxl-headers; see its README)
 src/
-  tests_icc.zig  ICC integration tests (validated against libjxl-produced
+  tests_icc.zig    ICC integration tests (validated against libjxl-produced
              profiles, jpeg/vardct/codec roundtrips)
+  tests_patches.zig  patch integration tests (integer + fp16 roundtrips
+             through the codec/animation layers, libjxl-validated)
   vardct/    JPEG-transcode VarDCT frames: quantizer params, RAW quant tables,
              block context map, coefficient orders (decode of custom
              Lehmer-coded orders + the encoder-side ComputeCoeffOrder
@@ -109,8 +115,9 @@ src/
 
 ```
 zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
-                     # jxl-modular — каждый со своим `zig build test`)
-zig build test       # 222 tests: headers, codec, roundtrips,
+                     # jxl-modular, jxl-headers, jxl-patches — each with
+                     # its own `zig build test`)
+zig build test       # 193 tests: codec, roundtrips,
                      # ICC codec, animations, ANS stress, JPEG parse/write,
                      # JPEG transcode (incl. CfL + coeff-order variants,
                      # Lehmer/ order roundtrips), float samples (PFM IO,

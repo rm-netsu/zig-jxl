@@ -1,16 +1,16 @@
-//! Интерфейс чтения символов (аналог `ANSSymbolReader` из lib/jxl/dec_ans.h)
-//! и две реализации:
-//!  * `MockSymbolReader` — заглушка для юнит-тестов DecodeTree (последовательность
-//!    значений на контекст);
-//!  * `PrefixSymbolReader` — Brotli-совместимые prefix-коды (без ANS/LZ77),
-//!    собранные в prefix_code.zig.
+//! Symbol reading interface (analogous to `ANSSymbolReader` from lib/jxl/dec_ans.h)
+//! with two implementations:
+//!  * `MockSymbolReader` — a stub for unit-testing DecodeTree (a sequence of
+//!    values per context);
+//!  * `PrefixSymbolReader` — Brotli-compatible prefix codes (no ANS/LZ77),
+//!    assembled in prefix_code.zig.
 //!
-//! Полный ANS-декодер не входит в объём порта: `ma.decodeTree` принимает
-//! любой тип (comptime anytype), предоставляющий:
-//!   readHybridUint(ctx: usize, br: *BitReader) u32   — контекст уже
-//!       спроецирован через context_map внутри ридера;
-//!   checkFinalState() bool                           — аналог CheckANSFinalState;
-//!   isPropertyContextDegenerate() bool               — аналог проверки
+//! A full ANS decoder is out of scope for this port: `ma.decodeTree` accepts
+//! any type (comptime anytype) that provides:
+//!   readHybridUint(ctx: usize, br: *BitReader) u32   — the context has already
+//!       been projected through context_map inside the reader;
+//!   checkFinalState() bool                           — analog of CheckANSFinalState;
+//!   isPropertyContextDegenerate() bool               — analog of the check
 //!       degenerate_symbols[context_map[kPropertyContext]] > 0 ("Infinite tree").
 
 const std = @import("std");
@@ -18,8 +18,8 @@ const hybrid_uint = @import("hybrid_uint.zig");
 const prefix_code = @import("prefix_code.zig");
 const BitReader = @import("bits").bit_io.BitReader;
 
-/// Один префиксный код + его гибридная uint-конфигурация
-/// (аналог пары (HuffmanDecodingData, HybridUintConfig) из ANSCode).
+/// One prefix code plus its hybrid uint configuration
+/// (analogous to the (HuffmanDecodingData, HybridUintConfig) pair from ANSCode).
 pub const PrefixCode = struct {
     huffman: prefix_code.HuffmanDecodingData = .{},
     uint_config: hybrid_uint.HybridUintConfig = .{},
@@ -29,23 +29,23 @@ pub const PrefixCode = struct {
     }
 };
 
-/// Ридер на префиксных кодах. Аналог ANSSymbolReader при use_prefix_code=1
-/// и без LZ77 (LZ77 — часть ANS-слоя, не портируется).
+/// Reader based on prefix codes. Analogous to ANSSymbolReader with
+/// use_prefix_code=1 and no LZ77 (LZ77 is part of the ANS layer, not ported).
 pub const PrefixSymbolReader = struct {
     codes: []PrefixCode,
     context_map: []const u8,
 
-    /// ctx — "кластеризованный" индекс (уже после context_map).
+    /// ctx is a "clustered" index (already after context_map).
     pub fn readHybridUintClustered(self: *const PrefixSymbolReader, ctx: usize, br: *BitReader) u32 {
-        // Аналог br->Refill() из ReadHybridUintClusteredInlined: покрывает
-        // и чтение символа (<= 15 бит), и nibbles (<= 29 бит).
+        // Analogous to br->Refill() in ReadHybridUintClusteredInlined: it covers
+        // both the symbol read (<= 15 bits) and the nibbles (<= 29 bits).
         br.refill();
         const code = &self.codes[ctx];
         const token = code.huffman.readSymbol(br);
         return code.uint_config.readValue(token, br);
     }
 
-    /// Аналог ReadHybridUint(ctx, br, context_map).
+    /// Analogous to ReadHybridUint(ctx, br, context_map).
     pub fn readHybridUint(self: *const PrefixSymbolReader, ctx: usize, br: *BitReader) u32 {
         return self.readHybridUintClustered(self.context_map[ctx], br);
     }
@@ -55,9 +55,9 @@ pub const PrefixSymbolReader = struct {
         return true;
     }
 
-    /// Аналог tree_code.degenerate_symbols[context_map[kPropertyContext]] > 0.
-    /// Код "вырожден", если в нём ровно один символ; если при этом символ
-    /// ненулевой, дерево не сможет завершиться ("Infinite tree").
+    /// Analogous to tree_code.degenerate_symbols[context_map[kPropertyContext]] > 0.
+    /// A code is "degenerate" if it contains exactly one symbol; if that symbol
+    /// is non-zero, the tree can never terminate ("Infinite tree").
     pub fn isPropertyContextDegenerate(self: *const PrefixSymbolReader) bool {
         // kPropertyContext == 1 (ma_common.h).
         const h = &self.codes[self.context_map[1]].huffman;
@@ -70,9 +70,9 @@ pub const PrefixSymbolReader = struct {
     }
 };
 
-/// Заглушка для юнит-тестов: выдаёт заранее заданные значения по контекстам.
+/// Stub for unit tests: returns pre-set values per context.
 pub const MockSymbolReader = struct {
-    values: []const []const u32, // последовательность значений на контекст
+    values: []const []const u32, // sequence of values per context
     pos: []usize,
     final_state_ok: bool = true,
 
@@ -104,18 +104,18 @@ pub const MockSymbolReader = struct {
     }
 };
 
-test "PrefixSymbolReader: базовое чтение через простой код" {
+test "PrefixSymbolReader: basic reading via a simple code" {
     const gpa = std.testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
 
-    // Код: 2 символа {0, 1}, гибрид-конфиг (0,0,0) (значение = токен).
+    // Code: 2 symbols {0, 1}, hybrid config (0,0,0) (value = token).
     var w = BitWriter.init(gpa);
     defer w.deinit();
     w.write(2, 1); // simple
     w.write(2, 1); // nsym=2
     w.write(1, 0); // alphabet_size=2 -> max_bits=1
     w.write(1, 1);
-    // Символы: 0 (значение 0), 1 (значение 1), 1, 0
+    // Symbols: 0 (value 0), 1 (value 1), 1, 0
     w.write(1, 0);
     w.write(1, 1);
     w.write(1, 1);
@@ -136,7 +136,7 @@ test "PrefixSymbolReader: базовое чтение через простой 
     codes[0].deinit(gpa);
 }
 
-test "MockSymbolReader: последовательности" {
+test "MockSymbolReader: sequences" {
     const gpa = std.testing.allocator;
     const seqs = [_][]const u32{ &.{ 1, 0, 2 }, &.{5} };
     var reader = try MockSymbolReader.init(gpa, &seqs);

@@ -1,6 +1,6 @@
-//! Порт `lib/jxl/modular/encoding/enc_ma.h` / `enc_ma.cc` — построение и
-//! запись MA-деревьев (энкодер). SIMD (Highway) заменён скалярной
-//! реализацией `estimateBits` с тем же приближением `FastLog2f`.
+//! Port of `lib/jxl/modular/encoding/enc_ma.h` / `enc_ma.cc` — building and
+//! writing MA trees (encoder). SIMD (Highway) is replaced by a scalar
+//! `estimateBits` implementation with the same `FastLog2f` approximation.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -34,21 +34,21 @@ pub const kNumNonrefProperties = options.kNumNonrefProperties;
 pub const kANSLogTabSize = 12;
 pub const kANSTabSize = 1 << kANSLogTabSize;
 
-/// Порт `Token` (enc_ans.h).
+/// Port of `Token` (enc_ans.h).
 pub const Token = struct {
     is_lz77_length: bool = false,
     context: u32,
     value: u32,
 };
 
-/// Порт `ResidualToken` (enc_ma.h).
+/// Port of `ResidualToken` (enc_ma.h).
 pub const ResidualToken = struct {
     tok: u8,
     nbits: u8,
 };
 
-/// Приближение log2 рациональным полиномом (порт FastLog2f из
-/// base/fast_math-inl.h, скалярная версия).
+/// Approximation of log2 with a rational polynomial (port of FastLog2f from
+/// base/fast_math-inl.h, scalar version).
 fn fastLog2f(x: f32) f32 {
     const p = [3]f32{
         -1.8503833400518310E-06,
@@ -62,7 +62,7 @@ fn fastLog2f(x: f32) f32 {
     };
 
     const x_bits: i32 = @bitCast(x);
-    // Приведение диапазона к [-1/3, 1/3].
+    // Range reduction to [-1/3, 1/3].
     const exp_bits = x_bits -% 0x3f2aaaab; // = 2/3
     const exp_shifted = exp_bits >> 23;
     const mantissa: f32 = @bitCast(x_bits -% (exp_shifted << 23));
@@ -75,9 +75,9 @@ fn fastLog2f(x: f32) f32 {
     return num / den + exp_val;
 }
 
-/// Порт `EstimateBits` (enc_ma.cc): энтропия гистограммы с учётом
-/// минимальной вероятности для символов с ненулевыми счётчиками.
-/// Скалярный эквивалент SIMD-версии (Padded(x) == x при одном "ланe").
+/// Port of `EstimateBits` (enc_ma.cc): entropy of the histogram, taking the
+/// minimum probability into account for symbols with non-zero counts.
+/// Scalar equivalent of the SIMD version (Padded(x) == x for one "lane").
 pub fn estimateBits(counts: []const i32, num_symbols: usize) f32 {
     var total: i32 = 0;
     for (counts[0..num_symbols]) |c| total +%= c;
@@ -90,17 +90,17 @@ pub fn estimateBits(counts: []const i32, num_symbols: usize) f32 {
         const probs = counts_f * inv_total;
         const mprobs = @max(probs, minprob);
         var nbps = fastLog2f(mprobs);
-        // Если символ один (count == total) — стоимость нулевая.
+        // With a single symbol (count == total) the cost is zero.
         if (c == total) nbps = 0;
         bits_sum -= counts_f * nbps;
     }
     return bits_sum;
 }
 
-/// Порт `MakeSplitNode`. Заметьте: дерево расщепляет по «строго больше»;
-/// lchild получает предиктор rpred (ветка "> splitval"), rchild — lpred
-/// (ветка "<= splitval"); именование перекрёстное, но согласовано с
-/// декодером и MATreeLookup.
+/// Port of `MakeSplitNode`. Note: the tree splits on "strictly greater";
+/// lchild gets the rpred predictor (the "> splitval" branch), rchild gets
+/// lpred (the "<= splitval" branch); the naming is crossed but consistent
+/// with the decoder and MATreeLookup.
 pub fn makeSplitNode(
     tree: *Tree,
     gpa: Allocator,
@@ -116,13 +116,13 @@ pub fn makeSplitNode(
     tree.items[pos].rchild = @intCast(tree.items.len + 1);
     tree.items[pos].splitval = splitval;
     tree.items[pos].property = @intCast(property);
-    // Первый добавленный узел (lchild) — ветка "> splitval" с rpred.
+    // The first added node (lchild) is the "> splitval" branch with rpred.
     try tree.append(gpa, .{});
     tree.items[tree.items.len - 1].property = -1;
     tree.items[tree.items.len - 1].predictor = rpred;
     tree.items[tree.items.len - 1].predictor_offset = roff;
     tree.items[tree.items.len - 1].multiplier = 1;
-    // Второй узел (rchild) — ветка "<= splitval" с lpred.
+    // The second node (rchild) is the "<= splitval" branch with lpred.
     try tree.append(gpa, .{});
     tree.items[tree.items.len - 1].property = -1;
     tree.items[tree.items.len - 1].predictor = lpred;
@@ -132,7 +132,7 @@ pub fn makeSplitNode(
 
 pub const IntersectionType = enum { none, partial, inside };
 
-/// Порт `BoxIntersects`.
+/// Port of `BoxIntersects`.
 pub fn boxIntersects(
     needle: StaticPropRange,
     haystack: StaticPropRange,
@@ -161,25 +161,25 @@ pub fn boxIntersects(
     return if (partial) .partial else .inside;
 }
 
-/// Порт `TreeSamples` (enc_ma.h) — collects all data needed to build a tree.
+/// Port of `TreeSamples` (enc_ma.h) — collects all data needed to build a tree.
 pub const TreeSamples = struct {
     gpa: Allocator,
-    /// Информация о вычетах: токен и число доп. бит, по предиктору.
+    /// Residual information: token and number of extra bits, per predictor.
     residuals: std.ArrayList(std.ArrayList(ResidualToken)) = .empty,
-    /// Число вхождений каждого образца.
+    /// Number of occurrences of each sample.
     sample_counts: std.ArrayList(u16) = .empty,
     num_static_props: usize = 0,
-    /// Квантованные статические свойства.
+    /// Quantized static properties.
     static_props: [kNumStaticProperties]std.ArrayList(u32) = .{ .empty, .empty },
-    /// Значения свойств, квантованные до <= 256 различных значений.
+    /// Property values, quantized to <= 256 distinct values.
     props: std.ArrayList(std.ArrayList(u8)) = .empty,
-    /// Информация о деквантовании `props`.
+    /// Dequantization information for `props`.
     compact_properties: std.ArrayList(std.ArrayList(i32)) = .empty,
-    /// Используемые свойства.
+    /// Properties in use.
     props_to_use: std.ArrayList(u32) = .empty,
-    /// Используемые предикторы.
+    /// Predictors in use.
     predictors: std.ArrayList(Predictor) = .empty,
-    /// Отображение значения свойства -> квантованное значение.
+    /// Property value -> quantized value mapping.
     static_property_mapping: [kNumStaticProperties]std.ArrayList(u16) = .{ .empty, .empty },
     property_mapping: std.ArrayList(std.ArrayList(u8)) = .empty,
     num_samples: usize = 0,
@@ -254,7 +254,7 @@ pub const TreeSamples = struct {
         return self.num_static_props;
     }
 
-    /// Возвращает *квантованное* значение свойства.
+    /// Returns the *quantized* property value.
     pub fn propertyStatic(self: *const TreeSamples, property_index: usize, i: usize) u32 {
         return self.static_props[property_index].items[i];
     }
@@ -283,7 +283,7 @@ pub const TreeSamples = struct {
         return self.props_to_use.items.len;
     }
 
-    /// Порт `SetPredictor`.
+    /// Port of `SetPredictor`.
     pub fn setPredictor(self: *TreeSamples, predictor: Predictor, wp_tree_mode: TreeMode) !void {
         const gpa = self.gpa;
         self.predictors.clearRetainingCapacity();
@@ -309,7 +309,7 @@ pub const TreeSamples = struct {
             try self.predictors.append(gpa, predictor);
         }
         if (wp_tree_mode == .no_wp) {
-            // Удалить Weighted.
+            // Remove Weighted.
             var i: usize = 0;
             while (i < self.predictors.items.len) {
                 if (self.predictors.items[i] == .weighted) {
@@ -323,7 +323,7 @@ pub const TreeSamples = struct {
         for (self.residuals.items) |*r| r.* = .empty;
     }
 
-    /// Порт `SetProperties`.
+    /// Port of `SetProperties`.
     pub fn setProperties(self: *TreeSamples, properties: []const u32, wp_tree_mode: TreeMode) !void {
         const gpa = self.gpa;
         self.props_to_use.clearRetainingCapacity();
@@ -350,7 +350,7 @@ pub const TreeSamples = struct {
             return error.InvalidPropertySetConfiguration;
         }
         self.num_static_props = 0;
-        // Статические свойства, если есть, идут первыми.
+        // Static properties, if any, come first.
         for (self.props_to_use.items, 0..) |prop, i| {
             if (prop < kNumStaticProperties) {
                 std.debug.assert(i == prop);
@@ -361,7 +361,7 @@ pub const TreeSamples = struct {
         for (self.props.items) |*p| p.* = .empty;
     }
 
-    /// Порт `InitTable`.
+    /// Port of `InitTable`.
     fn initTable(self: *TreeSamples, log_size: usize) !void {
         const gpa = self.gpa;
         const size = @as(usize, 1) << @intCast(log_size);
@@ -375,7 +375,7 @@ pub const TreeSamples = struct {
         }
     }
 
-    /// Порт `AddToTableAndMerge`. Возвращает true, если образец уже был.
+    /// Port of `AddToTableAndMerge`. Returns true if the sample already existed.
     fn addToTableAndMerge(self: *TreeSamples, a: usize) bool {
         const pos1 = self.hash1(a);
         const pos2 = self.hash2(a);
@@ -411,7 +411,7 @@ pub const TreeSamples = struct {
         }
     }
 
-    /// Порт `PrepareForSamples`.
+    /// Port of `PrepareForSamples`.
     pub fn prepareForSamples(self: *TreeSamples, extra_num_samples: usize) !void {
         const gpa = self.gpa;
         for (self.residuals.items) |*res| {
@@ -428,7 +428,7 @@ pub const TreeSamples = struct {
         try self.initTable(next_size);
     }
 
-    /// Порт `Hash1`.
+    /// Port of `Hash1`.
     fn hash1(self: *const TreeSamples, a: usize) usize {
         const constant: u64 = 0x1e35a7bd;
         var h: u64 = constant;
@@ -445,7 +445,7 @@ pub const TreeSamples = struct {
         return @intCast((h >> 16) & (self.dedup_table.items.len - 1));
     }
 
-    /// Порт `Hash2`.
+    /// Port of `Hash2`.
     fn hash2(self: *const TreeSamples, a: usize) usize {
         const constant: u64 = 0x1e35a7bd1e35a7bd;
         var h: u64 = constant;
@@ -476,7 +476,7 @@ pub const TreeSamples = struct {
         return true;
     }
 
-    /// `prop` — ИНДЕКС в props_to_use (как в C++ QuantizeProperty).
+    /// `prop` is an INDEX into props_to_use (as in the C++ QuantizeProperty).
     pub fn quantizeProperty(self: *const TreeSamples, prop: u32, v_in: i32) u32 {
         std.debug.assert(prop >= self.num_static_props);
         const v = common.clamp1(v_in, -TreeSamples.kPropertyRange, TreeSamples.kPropertyRange) + TreeSamples.kPropertyRange;
@@ -489,7 +489,7 @@ pub const TreeSamples = struct {
         return self.static_property_mapping[prop].items[@intCast(v)];
     }
 
-    /// Порт `AddSample`.
+    /// Port of `AddSample`.
     pub fn addSample(
         self: *TreeSamples,
         pixel: pixel_type_w,
@@ -522,7 +522,7 @@ pub const TreeSamples = struct {
         }
     }
 
-    /// Порт `Swap`.
+    /// Port of `Swap`.
     pub fn swap(self: *TreeSamples, a: usize, b: usize) void {
         if (a == b) return;
         for (self.residuals.items) |*r| {
@@ -542,7 +542,7 @@ pub const TreeSamples = struct {
         self.dedup_table.clearAndFree(gpa);
     }
 
-    /// Порт `PreQuantizeProperties`.
+    /// Port of `PreQuantizeProperties`.
     pub fn preQuantizeProperties(
         self: *TreeSamples,
         range: StaticPropRange,
@@ -554,7 +554,7 @@ pub const TreeSamples = struct {
         max_property_values: usize,
     ) !void {
         const gpa = self.gpa;
-        // Пороги для канала и группы при принудительных расщеплениях.
+        // Thresholds for channel and group for forced splits.
         var channel_multiplier_thresholds: std.ArrayList(i32) = .empty;
         defer channel_multiplier_thresholds.deinit(gpa);
         var group_multiplier_thresholds: std.ArrayList(i32) = .empty;
@@ -588,7 +588,7 @@ pub const TreeSamples = struct {
         var abs_diff_thresholds: std.ArrayList(i32) = .empty;
         defer abs_diff_thresholds.deinit(gpa);
 
-        // mutable копии сэмплов (C++ модифицирует по ссылке).
+        // Mutable copies of the samples (C++ modifies them in place).
         var pixel_samples_mut: std.ArrayList(pixel_type) = .empty;
         defer pixel_samples_mut.deinit(gpa);
         try pixel_samples_mut.appendSlice(gpa, pixel_samples);
@@ -632,13 +632,13 @@ pub const TreeSamples = struct {
             }
         }
 
-        // Примечание: в C++ pixel_samples/diff_samples модифицируются на
-        // месте (берутся модули); здесь они только читаются, копии живут
-        // внутри функции.
+        // Note: in C++ pixel_samples/diff_samples are modified in place
+        // (absolute values are taken); here they are only read, the copies
+        // live inside this function.
     }
 };
 
-// Хелперы PreQuantizeProperties (каждый возвращает копию порогов).
+// PreQuantizeProperties helpers (each returns a copy of the thresholds).
 
 fn quantizeChannelOr(gpa: Allocator, cmt: []const i32, cpc: []const u32, mpv: usize) !std.ArrayList(i32) {
     if (cmt.len != 0) {
@@ -736,7 +736,7 @@ fn sortAndDedup(list: *std.ArrayList(i32)) void {
     list.items.len = out_len;
 }
 
-/// Порт `QuantizeHistogram` (enc_ma.cc): пороги-квантили гистограммы.
+/// Port of `QuantizeHistogram` (enc_ma.cc): quantile thresholds of the histogram.
 pub fn quantizeHistogram(gpa: Allocator, histogram: []const u32, num_chunks: usize) !std.ArrayList(i32) {
     var out: std.ArrayList(i32) = .empty;
     errdefer out.deinit(gpa);
@@ -753,21 +753,21 @@ pub fn quantizeHistogram(gpa: Allocator, histogram: []const u32, num_chunks: usi
             while (cumsum * num_chunks >= threshold * sum) threshold += 1;
         }
     }
-    // Последнее значение собирает всю гистограмму и порогом не является.
+    // The last value covers the whole histogram and is not a threshold.
     _ = out.pop();
     return out;
 }
 
 const kSampleRange = 512;
 
-/// Порт `ClampSamples`.
+/// Port of `ClampSamples`.
 fn clampSamples(samples: []pixel_type) void {
     for (samples) |*v| {
         v.* = common.clamp1(v.*, -kSampleRange, kSampleRange);
     }
 }
 
-/// Порт `QuantizeSamples`: вызывать для значений в [-kSampleRange..kSampleRange].
+/// Port of `QuantizeSamples`: call with values in [-kSampleRange..kSampleRange].
 pub fn quantizeSamples(gpa: Allocator, samples: []const pixel_type, num_chunks: usize) !std.ArrayList(i32) {
     var out: std.ArrayList(i32) = .empty;
     errdefer out.deinit(gpa);
@@ -786,7 +786,7 @@ pub fn quantizeSamples(gpa: Allocator, samples: []const pixel_type, num_chunks: 
     return out;
 }
 
-/// Порт `quantize_coordinate`.
+/// Port of `quantize_coordinate`.
 fn quantizeCoordinate(gpa: Allocator, max_property_values: usize) !std.ArrayList(i32) {
     var out: std.ArrayList(i32) = .empty;
     errdefer out.deinit(gpa);
@@ -797,7 +797,7 @@ fn quantizeCoordinate(gpa: Allocator, max_property_values: usize) !std.ArrayList
     return out;
 }
 
-/// Порт `QuantMap`: to[i] = число порогов from, меньших i - bias.
+/// Port of `QuantMap`: to[i] = number of `from` thresholds less than i - bias.
 fn quantMap(comptime T: type, gpa: Allocator, from: []const i32, to: *std.ArrayList(T), num_pegs: usize, bias: i32) !void {
     try to.resize(gpa, num_pegs);
     var mapped: usize = 0;
@@ -809,8 +809,8 @@ fn quantMap(comptime T: type, gpa: Allocator, from: []const i32, to: *std.ArrayL
     }
 }
 
-/// Порт `SplitTreeSamples<S>`: переставляет образцы так, что [begin, pos)
-/// содержит значения <= val, а [pos, end) — > val.
+/// Port of `SplitTreeSamples<S>`: permutes the samples so that [begin, pos)
+/// contains values <= val and [pos, end) contains values > val.
 fn splitTreeSamplesStatic(tree_samples: *TreeSamples, begin: usize, pos: usize, end: usize, prop: usize, val: u32) void {
     var begin_pos = begin;
     var end_pos = pos;
@@ -849,7 +849,7 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
     }
 }
 
-/// Порт `CollectExtraBitsIncrease<S>`.
+/// Port of `CollectExtraBitsIncrease<S>`.
 fn collectExtraBitsIncreaseStatic(
     tree_samples: *const TreeSamples,
     rtokens: []const ResidualToken,
@@ -892,7 +892,7 @@ fn collectExtraBitsIncreaseNonStatic(
     }
 }
 
-/// Порт `FindBestSplit` — жадное построение дерева по выборке образцов.
+/// Port of `FindBestSplit` — greedy tree construction over the collected samples.
 pub fn findBestSplit(
     gpa: Allocator,
     tree_samples: *TreeSamples,
@@ -947,7 +947,7 @@ pub fn findBestSplit(
         var best_split_nonstatic = SplitInfo{};
         var best_split_nowp = SplitInfo{};
 
-        // Максимум токенов в диапазоне.
+        // Maximum number of tokens in the range.
         var max_symbols: usize = 0;
         for (0..num_predictors) |pred| {
             for (begin..end) |i| {
@@ -984,7 +984,7 @@ pub fn findBestSplit(
         var best: *SplitInfo = &best_split_nonstatic;
 
         var forced_split = SplitInfo{};
-        // Расщепления по диапазонам множителей.
+        // Splits over multiplier ranges.
         for (mul_info) |mmi| {
             var axis: u32 = 0;
             var val: u32 = 0;
@@ -1048,7 +1048,8 @@ pub fn findBestSplit(
             const counts_below = try gpa.alloc(i32, max_symbols);
             defer gpa.free(counts_below);
 
-            // Чем ниже порог, тем шумнее оценка; не спешим менять предиктор.
+            // The lower the threshold, the noisier the estimate;
+            // do not rush to change the predictor.
             const change_pred_penalty: f32 = 800.0 / (100.0 + threshold);
             for (0..num_properties) |prop| {
                 if (!(base_bits > threshold)) break;
@@ -1089,7 +1090,7 @@ pub fn findBestSplit(
                 try costs_r.resize(gpa, last_used - first_used);
                 @memset(costs_r.items, CostInfo{});
 
-                // Для всех предикторов — стоимость каждой стороны расщепления.
+                // For all predictors — the cost of each side of the split.
                 for (0..num_predictors) |pred| {
                     const rtokens = tree_samples.rTokens(pred);
                     if (prop < tree_samples.numStaticProps()) {
@@ -1100,7 +1101,7 @@ pub fn findBestSplit(
                     @memcpy(counts_above, counts[pred * max_symbols .. pred * max_symbols + max_symbols]);
                     @memset(counts_below, 0);
                     var extra_bits_below: usize = 0;
-                    // last_used исключается: ни одна сторона не пуста.
+                    // last_used is excluded: neither side is empty.
                     var i = first_used;
                     while (i < last_used) : (i += 1) {
                         if (prop_value_used_count.items[i] == 0) continue;
@@ -1116,13 +1117,13 @@ pub fn findBestSplit(
                         const lcost = estimateBits(counts_below, max_symbols) +
                             @as(f32, @floatFromInt(extra_bits_below));
                         var penalty: f32 = 0;
-                        // Не отговариваем от ухода от Weighted.
+                        // Do not discourage moving away from Weighted.
                         if (tree_samples.predictorFromIndex(pred) != tree.items[pos].predictor and
                             tree.items[pos].predictor != .weighted)
                         {
                             penalty = change_pred_penalty;
                         }
-                        // При равенстве — предпочесть Zero, штрафовать Weighted.
+                        // On ties prefer Zero, penalize Weighted.
                         if (tree_samples.predictorFromIndex(pred) == .weighted) {
                             penalty += 1e-8;
                         }
@@ -1141,7 +1142,7 @@ pub fn findBestSplit(
                         }
                     }
                 }
-                // Поиск расщепления с минимальной суммой стоимостей сторон.
+                // Find the split with the minimal sum of the side costs.
                 var split = begin;
                 var i = first_used;
                 while (i < last_used) : (i += 1) {
@@ -1170,7 +1171,7 @@ pub fn findBestSplit(
                         best_ref.rpred = costs_r.items[i - first_used].pred;
                     }
                 }
-                // Очистка для last_used.
+                // Cleanup for last_used.
                 if (last_used < extra_bits_increase.items.len) {
                     extra_bits_increase.items[last_used] = 0;
                     for (0..max_symbols) |sym| {
@@ -1179,19 +1180,19 @@ pub fn findBestSplit(
                 }
             }
 
-            // Постараться не вводить WP.
+            // Try to avoid introducing WP.
             if (best_split_nowp.cost() + threshold < base_bits and
                 best_split_nowp.cost() <= fast_decode_multiplier * best.cost())
             {
                 best = &best_split_nowp;
             }
-            // Расщепление по статическим свойствам, если не сильно дороже.
+            // Split on static properties if it is not much more expensive.
             if (best_split_static.cost() + threshold < base_bits and
                 best_split_static.cost() <= fast_decode_multiplier * best.cost())
             {
                 best = &best_split_static;
             }
-            // Статические свойства для создания константных узлов.
+            // Static properties for creating constant nodes.
             if (best_split_static_constant.cost() + threshold < base_bits) {
                 best = &best_split_static_constant;
             }
@@ -1200,9 +1201,9 @@ pub fn findBestSplit(
         if (best.cost() + threshold < base_bits) {
             const p = tree_samples.propertyFromIndex(best.prop);
             const dequant = tree_samples.unquantizeProperty(best.prop, best.val);
-            // Расщепить узел и продолжить с потомками.
+            // Split the node and continue with the children.
             try makeSplitNode(tree, gpa, pos, @intCast(p), dequant, best.lpred, 0, best.rpred, 0);
-            // "Сортировка" по победившему свойству.
+            // "Sort" by the winning property.
             if (best.prop < tree_samples.numStaticProps()) {
                 splitTreeSamplesStatic(tree_samples, begin, best.pos, end, best.prop, best.val);
             } else {
@@ -1212,19 +1213,19 @@ pub fn findBestSplit(
             if (p < kNumStaticProperties) {
                 new_sp_range[p][1] = @intCast(dequant + 1);
             }
-            // rchild: [begin, best->pos), значения <= splitval.
+            // rchild: [begin, best->pos), values <= splitval.
             try nodes.append(gpa, .{ .pos = tree.items[pos].rchild, .begin = begin, .end = best.pos, .static_prop_range = new_sp_range });
             new_sp_range = static_prop_range;
             if (p < kNumStaticProperties) {
                 new_sp_range[p][0] = @intCast(dequant + 1);
             }
-            // lchild: [best->pos, end), значения > splitval.
+            // lchild: [best->pos, end), values > splitval.
             try nodes.append(gpa, .{ .pos = tree.items[pos].lchild, .begin = best.pos, .end = end, .static_prop_range = new_sp_range });
         }
     }
 }
 
-/// Порт `ComputeBestTree`.
+/// Port of `ComputeBestTree`.
 pub fn computeBestTree(
     gpa: Allocator,
     tree_samples: *TreeSamples,
@@ -1245,7 +1246,7 @@ pub fn computeBestTree(
     try findBestSplit(gpa, tree_samples, threshold, mul_info, static_prop_range, fast_decode_multiplier, tree);
 }
 
-/// Порт `CollectPixelSamples`.
+/// Port of `CollectPixelSamples`.
 pub fn collectPixelSamples(
     gpa: Allocator,
     img: *const image_mod.Image,
@@ -1264,7 +1265,7 @@ pub fn collectPixelSamples(
         try channel_pixel_count.append(gpa, 0);
     }
     var rng = rng_mod.Rng.init(group_id);
-    // 10% от итогового числа образцов для квантования свойств.
+    // 10% of the total number of samples for property quantization.
     const fraction = @min(opts.nb_repeats * 0.1, 0.99);
     const dist = rng_mod.Rng.makeGeometric(fraction);
     var total_pixels: usize = 0;
@@ -1276,7 +1277,7 @@ pub fn collectPixelSamples(
         {
             break;
         }
-        if (ch.w <= 1 or ch.h == 0) continue; // пропустить пустые/узкие каналы
+        if (ch.w <= 1 or ch.h == 0) continue; // skip empty/narrow channels
         try channel_ids.append(gpa, i);
         group_pixel_count.items[group_id] += @intCast(ch.w * ch.h);
         channel_pixel_count.items[i] += @intCast(ch.w * ch.h);
@@ -1321,8 +1322,8 @@ pub fn collectPixelSamples(
     }
 }
 
-/// Порт `TokenizeTree` (enc_ma.cc): обход дерева в ширину, выдача токенов и
-/// перестроенного дерева для декодера.
+/// Port of `TokenizeTree` (enc_ma.cc): breadth-first traversal of the tree,
+/// emitting tokens and the reconstructed tree for the decoder.
 pub fn tokenizeTree(
     gpa: Allocator,
     tree: []const PropertyDecisionNode,
@@ -1379,61 +1380,60 @@ pub fn tokenizeTree(
 }
 
 // ---------------------------------------------------------------------------
-// Тесты
+// Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "estimateBits: нулевая энтропия для одного символа" {
+test "estimateBits: zero entropy for a single symbol" {
     const counts = [_]i32{ 0, 0, 100, 0 };
     const b = estimateBits(&counts, counts.len);
     try testing.expectEqual(@as(f32, 0), b);
 }
 
-test "estimateBits: равномерное распределение ~ log2(num_symbols)" {
+test "estimateBits: uniform distribution ~ log2(num_symbols)" {
     const counts = [_]i32{ 10, 10, 10, 10 };
     const b = estimateBits(&counts, counts.len);
-    // 4 символа по 25% -> ~2 бита/символ * 40 = ~80 бит.
+    // 4 symbols at 25% -> ~2 bits/symbol * 40 = ~80 bits.
     try testing.expect(b > 70 and b < 90);
 }
 
-test "fastLog2f: близко к log2" {
+test "fastLog2f: close to log2" {
     try testing.expectApproxEqAbs(@as(f32, 3.0), fastLog2f(8.0), 0.01);
     try testing.expectApproxEqAbs(@as(f32, 0.0), fastLog2f(1.0), 0.01);
     try testing.expectApproxEqAbs(@as(f32, -2.0), fastLog2f(0.25), 0.01);
 }
 
-test "makeSplitNode: перекрёстное именование потомков" {
+test "makeSplitNode: crossed child naming" {
     const gpa = testing.allocator;
     var tree = Tree.empty;
     defer tree.deinit(gpa);
     try tree.append(gpa, .{ .property = -1, .predictor = .zero });
     try makeSplitNode(&tree, gpa, 0, 2, 42, .left, 7, .gradient, -7);
-    // Корень стал внутренним.
+    // The root became an internal node.
     try testing.expectEqual(@as(i16, 2), tree.items[0].property);
     try testing.expectEqual(@as(i32, 42), tree.items[0].splitval);
     try testing.expectEqual(@as(u32, 1), tree.items[0].lchild);
     try testing.expectEqual(@as(u32, 2), tree.items[0].rchild);
-    // lchild -> ветка "> splitval" -> rpred (gradient).
+    // lchild -> the "> splitval" branch -> rpred (gradient).
     try testing.expectEqual(Predictor.gradient, tree.items[1].predictor);
     try testing.expectEqual(@as(i64, -7), tree.items[1].predictor_offset);
-    // rchild -> ветка "<= splitval" -> lpred (left).
+    // rchild -> the "<= splitval" branch -> lpred (left).
     try testing.expectEqual(Predictor.left, tree.items[2].predictor);
     try testing.expectEqual(@as(i64, 7), tree.items[2].predictor_offset);
     try testing.expect(ma.validateTree(gpa, tree.items));
 }
 
-test "TreeSamples: addSample с дедупликацией" {
+test "TreeSamples: addSample with deduplication" {
     const gpa = testing.allocator;
     var ts = TreeSamples.init(gpa);
     defer ts.deinit();
     try ts.setPredictor(.zero, .default);
     try ts.setProperties(&.{ 0, 1, 15, 9, 10, 11, 12, 13 }, .default);
-    // Пропустим preQuantizeProperties: используем прямое заполнение
-    // компактных свойств нельзя — значит используем quantize* через
-    // подготовленные отображения. Для простоты: prepareForSamples + addSample
-    // требует property_mapping; вместо этого проверим дедупликацию на
-    // статических свойствах через предварительное квантование.
+    // Skip preQuantizeProperties: we cannot fill the compact properties
+    // directly, so we use quantize* through the prepared mappings. For
+    // simplicity: prepareForSamples + addSample requires property_mapping;
+    // instead we check deduplication on static properties via pre-quantization.
     try ts.preQuantizeProperties(
         .{ .{ 0, 100 }, .{ 0, 100 } },
         &.{},
@@ -1456,14 +1456,14 @@ test "TreeSamples: addSample с дедупликацией" {
     props[12] = 1;
     props[13] = 4;
 
-    // Одинаковые образцы: 5 раз.
+    // Identical samples: 5 times.
     for (0..5) |_| {
         try ts.addSample(100, &props, &predictions);
     }
     try testing.expectEqual(@as(usize, 5), ts.numSamples());
     try testing.expectEqual(@as(usize, 1), ts.numDistinctSamples());
-    // Другой образец (квантованное значение WP-свойства изменится:
-    // пороги {..., 3, 7, ...} -> 8 квантуется в 11, а 5 в 10).
+    // A different sample (the quantized value of the WP property changes:
+    // thresholds {..., 3, 7, ...} -> 8 quantizes to 11, while 5 -> 10).
     props[15] = 8;
     try ts.addSample(110, &props, &predictions);
     try testing.expectEqual(@as(usize, 6), ts.numSamples());
@@ -1471,7 +1471,7 @@ test "TreeSamples: addSample с дедупликацией" {
     ts.allSamplesDone();
 }
 
-test "tokenizeTree: одиночный лист" {
+test "tokenizeTree: single leaf" {
     const gpa = testing.allocator;
     var tree = Tree.empty;
     defer tree.deinit(gpa);
@@ -1491,14 +1491,14 @@ test "tokenizeTree: одиночный лист" {
     try testing.expectEqual(@as(u32, 6), tokens.items[2].value); // PackSigned(3)
     try testing.expectEqual(@as(u32, 3), tokens.items[3].value); // mul_log
     try testing.expectEqual(@as(u32, 0), tokens.items[4].value); // mul_bits
-    // Дерево декодера совпадает.
+    // Decoder tree matches.
     try testing.expectEqual(@as(usize, 1), decoder_tree.items.len);
     try testing.expectEqual(Predictor.gradient, decoder_tree.items[0].predictor);
     try testing.expectEqual(@as(i64, 3), decoder_tree.items[0].predictor_offset);
     try testing.expectEqual(@as(u32, 8), decoder_tree.items[0].multiplier);
 }
 
-test "tokenizeTree/decodeTree: round trip дерева" {
+test "tokenizeTree/decodeTree: tree round trip" {
     const gpa = testing.allocator;
     var tree = Tree.empty;
     defer tree.deinit(gpa);
@@ -1512,7 +1512,7 @@ test "tokenizeTree/decodeTree: round trip дерева" {
     defer decoder_tree.deinit(gpa);
     try tokenizeTree(gpa, tree.items, &tokens, &decoder_tree);
 
-    // Декодируем mock-ридером.
+    // Decode with the mock reader.
     const MockSymbolReader = @import("symbol_reader.zig").MockSymbolReader;
     var seqs: [kNumTreeContexts][]const u32 = undefined;
     var storage: [kNumTreeContexts]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty, .empty, .empty };
@@ -1539,12 +1539,12 @@ test "tokenizeTree/decodeTree: round trip дерева" {
     }
 }
 
-test "computeBestTree: простое расщепление по свойству" {
+test "computeBestTree: simple split on a property" {
     const gpa = testing.allocator;
     var ts = TreeSamples.init(gpa);
     defer ts.deinit();
-    // Два предиктора: Zero и Gradient (как Predictor::Best, но без WP-штрафа
-    // сложности).
+    // Two predictors: Zero and Gradient (like Predictor::Best, but without
+    // the WP complexity).
     try ts.setPredictor(.best, .default);
     try ts.setProperties(&.{ 0, 1, 15, 9, 10, 11, 12, 13 }, .default);
     try ts.preQuantizeProperties(
@@ -1558,13 +1558,13 @@ test "computeBestTree: простое расщепление по свойств
     );
     try ts.prepareForSamples(64);
 
-    // Образцы: первая группа (channel=0) — хорошо предсказывается Zero,
-    // вторая (channel=1) — Gradient. Свойство 0 (channel) должно дать
-    // расщепление с разными предикторами.
+    // Samples: the first group (channel=0) is predicted well by Zero,
+    // the second (channel=1) by Gradient. Property 0 (channel) should yield
+    // a split with different predictors.
     var props: [options.kNumNonrefProperties]pixel_type = .{0} ** options.kNumNonrefProperties;
     var predictions: [options.kNumModularEncoderPredictors]pixel_type_w = .{0} ** options.kNumModularEncoderPredictors;
 
-    // Группа A: channel=0, остатки ~ 0 для Zero.
+    // Group A: channel=0, residuals ~ 0 for Zero.
     for (0..16) |_| {
         props[0] = 0;
         props[1] = 0;
@@ -1573,7 +1573,7 @@ test "computeBestTree: простое расщепление по свойств
         predictions[@intFromEnum(Predictor.gradient)] = 40;
         try ts.addSample(10, &props, &predictions);
     }
-    // Группа B: channel=1, остатки ~ 0 для Gradient.
+    // Group B: channel=1, residuals ~ 0 for Gradient.
     for (0..16) |_| {
         props[0] = 1;
         props[1] = 0;
@@ -1586,7 +1586,7 @@ test "computeBestTree: простое расщепление по свойств
     var tree = Tree.empty;
     defer tree.deinit(gpa);
     try computeBestTree(gpa, &ts, 0.5, &.{}, .{ .{ 0, 2 }, .{ 0, 2 } }, 1.01, &tree);
-    // Дерево должно содержать расщепление по каналу (property 0).
+    // The tree must contain a split on the channel (property 0).
     try testing.expect(tree.items.len > 1);
     var found_channel_split = false;
     for (tree.items) |n| {
@@ -1596,21 +1596,21 @@ test "computeBestTree: простое расщепление по свойств
     try testing.expect(ma.validateTree(gpa, tree.items));
 }
 
-test "quantizeHistogram: пороги-квантили" {
+test "quantizeHistogram: quantile thresholds" {
     const gpa = testing.allocator;
     const hist = [_]u32{ 10, 10, 10, 10 };
     var th = try quantizeHistogram(gpa, &hist, 2);
     defer th.deinit(gpa);
-    // 2 chunks: порог на границе половины суммы.
+    // 2 chunks: threshold at the half-sum boundary.
     try testing.expect(th.items.len <= 1);
 }
 
-test "quantizeSamples: базовый случай" {
+test "quantizeSamples: basic case" {
     const gpa = testing.allocator;
     const samples = [_]pixel_type{ -10, 0, 10, 20, 30, 40, 50, 60 };
     var th = try quantizeSamples(gpa, &samples, 4);
     defer th.deinit(gpa);
-    // Пороги внутри диапазона сэмплов.
+    // Thresholds within the sample range.
     for (th.items) |v| {
         try testing.expect(v >= -10 and v <= 60);
     }

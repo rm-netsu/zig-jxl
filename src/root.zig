@@ -12,6 +12,9 @@
 //!   modules/headers/  - jxl-headers: codestream headers, container, ICC,
 //!                       Lehmer/permutation codec (depends on jxl-bits +
 //!                       jxl-entropy + brotli)
+//!   modules/patches/  - jxl-patches: reference patches, PatchDictionary +
+//!                       encoder-side patch search (depends on jxl-bits +
+//!                       jxl-entropy + jxl-modular + jxl-headers)
 //! The remaining layers are part of this package:
 //!   codec/    - pixel buffers, frame encoder/decoder
 //!   vardct/   - VarDCT (lossy) path
@@ -43,15 +46,14 @@ pub const modular = @import("modular");
 
 // --- jxl-headers package --------------------------------------------------
 pub const header = @import("headers");
+
+// --- jxl-patches package --------------------------------------------------
+pub const patches = @import("patches");
 pub const codec = struct {
     pub const pixel = @import("codec/pixel.zig");
     pub const encoder = @import("codec/encoder.zig");
     pub const decoder = @import("codec/decoder.zig");
     pub const animation = @import("codec/animation.zig");
-};
-pub const patches = struct {
-    pub const dictionary = @import("patches/dictionary.zig");
-    pub const enc_patches = @import("patches/enc_patches.zig");
 };
 pub const jpeg = struct {
     pub const jpeg_data = @import("jpeg/jpeg_data.zig");
@@ -80,14 +82,13 @@ test {
     _ = @import("entropy");
     _ = @import("modular");
     _ = @import("headers");
+    _ = @import("patches");
     _ = @import("tests_icc.zig");
+    _ = @import("tests_patches.zig");
     _ = @import("codec/pixel.zig");
     _ = @import("codec/tests_roundtrip.zig");
     _ = @import("codec/tests_ans_stress.zig");
     _ = @import("codec/tests_animation.zig");
-    _ = @import("patches/dictionary.zig");
-    _ = @import("patches/enc_patches.zig");
-    _ = @import("patches/tests_patches.zig");
     _ = @import("jpeg/jpeg_data.zig");
     _ = @import("jpeg/reader.zig");
     _ = @import("jpeg/writer.zig");

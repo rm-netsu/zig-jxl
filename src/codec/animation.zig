@@ -31,7 +31,7 @@ const image_mod = @import("modular").image;
 const stream = @import("modular").stream;
 const decoder = @import("decoder.zig");
 const pixel_mod = @import("pixel.zig");
-const patches_mod = @import("../patches/dictionary.zig");
+const patches_mod = @import("patches").dictionary;
 
 const Allocator = std.mem.Allocator;
 const BitReader = bit_io.BitReader;

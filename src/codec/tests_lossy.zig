@@ -146,7 +146,7 @@ test "lossy roundtrip: gradient decodes with reasonable quality" {
             pb.set(x, y, 2, @intCast(((x + y) * 255) / 110));
         }
     }
-    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(bytes);
 
     var got = try decoder.decode(alloc, bytes, .{});
@@ -173,7 +173,7 @@ test "lossy patch roundtrip: glyph pixels survive nearly exactly" {
     const alloc = std.testing.allocator;
     var pb = try makeTextImage(alloc, 128, 96);
     defer pb.deinit();
-    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.on);
+    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.on);
     defer alloc.free(bytes);
 
     var got = try decoder.decode(alloc, bytes, .{});
@@ -201,7 +201,7 @@ test "lossy patches: codestream shape (XYB reference frame + kPatches VarDCT)" {
     const alloc = std.testing.allocator;
     var pb = try makeTextImage(alloc, 128, 96);
     defer pb.deinit();
-    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.on);
+    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.on);
     defer alloc.free(bytes);
 
     var infos = try frameInfos(alloc, bytes);
@@ -220,7 +220,7 @@ test "lossy patches: codestream shape (XYB reference frame + kPatches VarDCT)" {
     try std.testing.expect(infos.items[1].flags & frame_mod.Flags.kSkipAdaptiveDCSmoothing == 0);
 
     // ... and without patches the codestream is a single VarDCT frame.
-    const bytes_np = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const bytes_np = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(bytes_np);
     var infos_np = try frameInfos(alloc, bytes_np);
     defer infos_np.deinit(alloc);
@@ -233,9 +233,9 @@ test "lossy patches shrink text-like images" {
     const alloc = std.testing.allocator;
     var pb = try makeTextImage(alloc, 256, 192);
     defer pb.deinit();
-    const with_patches = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.on);
+    const with_patches = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.on);
     defer alloc.free(with_patches);
-    const without = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const without = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(without);
     try std.testing.expect(with_patches.len * 3 < without.len);
 }
@@ -264,11 +264,11 @@ test "lossy: distance ladder monotonicity (smaller distance -> bigger file)" {
     const alloc = std.testing.allocator;
     var pb = try makeTextImage(alloc, 128, 96);
     defer pb.deinit();
-    const b_half = try encodeLossyBytes(alloc, &pb, 0.5, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const b_half = try encodeLossyBytes(alloc, &pb, 0.5, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(b_half);
-    const b_one = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const b_one = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(b_one);
-    const b_three = try encodeLossyBytes(alloc, &pb, 3.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const b_three = try encodeLossyBytes(alloc, &pb, 3.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(b_three);
     try std.testing.expect(b_half.len >= b_one.len);
     try std.testing.expect(b_one.len >= b_three.len);
@@ -279,7 +279,7 @@ test "lossy: linear float decode output" {
     var pb = try PixelBuffer.create(alloc, 40, 24, .rgb, false, 8);
     defer pb.deinit();
     for (pb.data) |*v| v.* = 128;
-    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("../patches/enc_patches.zig").PatchOverride.off);
+    const bytes = try encodeLossyBytes(alloc, &pb, 1.0, @import("patches").enc_patches.PatchOverride.off);
     defer alloc.free(bytes);
     var got = try decoder.decode(alloc, bytes, .{ .prefer_linear_float = true });
     defer got.deinit();

@@ -43,8 +43,8 @@ const context_predict = @import("modular").context_predict;
 const enc_ans = @import("entropy").enc_ans;
 const dec_ans = @import("entropy").dec_ans;
 
-const patches_mod = @import("../patches/dictionary.zig");
-const enc_patches = @import("../patches/enc_patches.zig");
+const patches_mod = @import("patches").dictionary;
+const enc_patches = @import("patches").enc_patches;
 
 fn ceilLog2Nonzero(v: usize) usize {
     std.debug.assert(v != 0);

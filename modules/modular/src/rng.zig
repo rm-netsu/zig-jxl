@@ -1,5 +1,5 @@
-//! Порт `lib/jxl/base/random.h` — Rng (xorshift128+) с геометрическим
-//! распределением. Нужен для `CollectPixelSamples` (enc_ma.cc).
+//! Port of `lib/jxl/base/random.h` — Rng (xorshift128+) with a geometric
+//! distribution. Needed for `CollectPixelSamples` (enc_ma.cc).
 
 const std = @import("std");
 
@@ -25,20 +25,20 @@ pub const Rng = struct {
         return bits;
     }
 
-    /// Равномерное u64 в [begin, end).
+    /// Uniform u64 in [begin, end).
     pub fn uniformU(self: *Rng, begin: u64, end: u64) u64 {
         std.debug.assert(end > begin);
         return self.next() % (end - begin) + begin;
     }
 
-    /// Равномерный float в [begin, end); только 23 бита случайности.
+    /// Uniform float in [begin, end); only 23 bits of randomness.
     pub fn uniformF(self: *Rng, begin: f32, end: f32) f32 {
         const u: u32 = @as(u32, @intCast(self.next() >> (64 - 23))) | 0x3F800000;
         const f: f32 = @bitCast(u);
         return (end - begin) * (f - 1.0) + begin;
     }
 
-    /// Состояние геометрического распределения (inv_log_1mp).
+    /// State of the geometric distribution (inv_log_1mp).
     pub const GeometricDistribution = f32;
 
     pub fn makeGeometric(p: f32) GeometricDistribution {
@@ -48,14 +48,14 @@ pub const Rng = struct {
     pub fn geometric(self: *Rng, dist: GeometricDistribution) u32 {
         const f = self.uniformF(0, 1);
         const l = @log(1.0 - f) * dist;
-        // C++: static_cast<uint32_t>(log) — усечение к нулю.
+        // C++: static_cast<uint32_t>(log) — truncation toward zero.
         if (l <= 0) return 0;
         if (l >= 4294967296.0) return std.math.maxInt(u32);
         return @intFromFloat(l);
     }
 };
 
-test "Rng: детерминированность и диапазоны" {
+test "Rng: determinism and ranges" {
     var a = Rng.init(42);
     var b = Rng.init(42);
     for (0..100) |_| {

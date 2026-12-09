@@ -1,11 +1,11 @@
-//! Порт `lib/jxl/huffman_table.cc` (`BuildHuffmanTable`) и
-//! `lib/jxl/dec_huffman.cc` (`HuffmanDecodingData`, чтение Brotli-совместимых
-//! prefix-кодов: простые коды NSYM=1..4/5 и сложные коды с RLE длин).
+//! Port of `lib/jxl/huffman_table.cc` (`BuildHuffmanTable`) and
+//! `lib/jxl/dec_huffman.cc` (`HuffmanDecodingData`, reading Brotli-compatible
+//! prefix codes: simple codes NSYM=1..4/5 and complex codes with length RLE).
 //!
-//! Полный ANS-декодер (dec_ans.cc) не портируется по условиям задачи:
-//! `SymbolReader`-интерфейс (см. symbol_reader.zig) принимает префиксные
-//! коды, собранные этим модулем. Здесь же — вспомогательный канонический
-//! кодировщик для round-trip-тестов.
+//! The full ANS decoder (dec_ans.cc) is not ported per the task scope:
+//! the `SymbolReader` interface (see symbol_reader.zig) accepts the prefix
+//! codes assembled by this module. Also included is a helper canonical
+//! encoder for round-trip tests.
 
 const std = @import("std");
 const bits = @import("bits").bits;
@@ -15,23 +15,23 @@ pub const kHuffmanTableBits = 8;
 pub const kPrefixMaxBits = 15; // PREFIX_MAX_BITS
 
 pub const HuffmanCode = struct {
-    bits: u8 = 0, // число бит для этого символа (или смещение таблицы)
-    value: u16 = 0, // значение символа (или смещение таблицы)
+    bits: u8 = 0, // number of bits for this symbol (or table offset)
+    value: u16 = 0, // symbol value (or table offset)
 };
 
-/// Возвращает reverse(reverse(key, len) + 1, len).
+/// Returns reverse(reverse(key, len) + 1, len).
 fn getNextKey(key: u32, len: u32) u32 {
     var step: u32 = @as(u32, 1) << @intCast(len - 1);
     while ((key & step) != 0) {
         step >>= 1;
     }
-    // step может дойти до 0 (кодовое пространство исчерпано) — в C++ это
-    // заворачивание int, в Zig нужно явное %.
+    // step may reach 0 (the code space is exhausted) — in C++ this is int
+    // wraparound, in Zig an explicit % is needed.
     return (key & (step -% 1)) +% step;
 }
 
-/// Кладёт code в table[start], table[start+step], ... — до end (не вкл.).
-/// Аналог ReplicateValue из huffman_table.cc: индексы start+end-step ... start+0.
+/// Writes code into table[start], table[start+step], ... — up to end (exclusive).
+/// Analogous to ReplicateValue from huffman_table.cc: indices start+end-step ... start+0.
 fn replicateValue(table: []HuffmanCode, start: usize, step: usize, end: usize, code: HuffmanCode) void {
     var e = end;
     while (e > 0) {
@@ -40,7 +40,7 @@ fn replicateValue(table: []HuffmanCode, start: usize, step: usize, end: usize, c
     }
 }
 
-/// Ширина таблицы следующего уровня.
+/// Bit width of the next-level table.
 fn nextTableBitSize(count: *const [16]u16, len_in: usize, root_bits: usize) usize {
     var len = len_in;
     var left: usize = @as(usize, 1) << @intCast(len - root_bits);
@@ -53,9 +53,9 @@ fn nextTableBitSize(count: *const [16]u16, len_in: usize, root_bits: usize) usiz
     return len - root_bits;
 }
 
-/// Порт `BuildHuffmanTable` (huffman_table.cc).
-/// `counts` — гистограмма длин кодов (индексы 1..15); МОДИФИЦИРУЕТСЯ на месте,
-/// как в C++. Возвращает итоговый размер таблицы или 0 при ошибке.
+/// Port of `BuildHuffmanTable` (huffman_table.cc).
+/// `counts` is the histogram of code lengths (indices 1..15); it is MODIFIED
+/// in place, as in C++. Returns the final table size, or 0 on error.
 pub fn buildHuffmanTable(
     gpa: std.mem.Allocator,
     root_table: []HuffmanCode,
@@ -68,11 +68,11 @@ pub fn buildHuffmanTable(
 
     if (code_lengths.len > (@as(usize, 1) << kPrefixMaxBits)) return 0;
 
-    // Сортированные по длине символы.
+    // Symbols sorted by length.
     const sorted = gpa.alloc(u16, code_lengths.len) catch return 0;
     defer gpa.free(sorted);
 
-    // Смещения в сортированной таблице по длинам.
+    // Offsets into the sorted table per length.
     var offset: [kPrefixMaxBits + 1]u16 = undefined;
     {
         var sum: u16 = 0;
@@ -85,7 +85,7 @@ pub fn buildHuffmanTable(
         }
     }
 
-    // Сортировка символов по длине (внутри длины — по номеру символа).
+    // Sort symbols by length (within a length, by symbol number).
     for (code_lengths, 0..) |l, symbol| {
         if (l != 0) {
             sorted[offset[l]] = @intCast(symbol);
@@ -95,18 +95,18 @@ pub fn buildHuffmanTable(
 
     var total_size: usize = @as(usize, 1) << @intCast(root_bits);
 
-    // Особый случай: код с единственным значением (offset[15] — сумма count[1..14]).
+    // Special case: a code with a single value (offset[15] — sum of count[1..14]).
     if (offset[kPrefixMaxBits] == 1) {
         const code = HuffmanCode{ .bits = 0, .value = sorted[0] };
         for (0..total_size) |key| root_table[key] = code;
         return total_size;
     }
 
-    var table_off: usize = 0; // смещение "table" от root_table
+    var table_off: usize = 0; // offset of "table" from root_table
     var table_bits: usize = root_bits;
     var table_size: usize = @as(usize, 1) << @intCast(table_bits);
 
-    // Уменьшить корневую таблицу, если возможно.
+    // Shrink the root table if possible.
     if (table_bits > max_length) {
         table_bits = max_length;
         table_size = @as(usize, 1) << @intCast(table_bits);
@@ -126,13 +126,13 @@ pub fn buildHuffmanTable(
         if (code_bits >= table_bits) break;
     }
 
-    // Если root_bits != table_bits — заполнена лишь часть таблицы; повторить.
+    // If root_bits != table_bits — only part of the table is filled; repeat.
     while (total_size != table_size) {
         @memcpy(root_table[table_size .. table_size * 2], root_table[0..table_size]);
         table_size <<= 1;
     }
 
-    // Таблицы второго уровня + указатели на них в корневой таблице.
+    // Second-level tables + pointers to them in the root table.
     const mask: u32 = @intCast(total_size - 1);
     var low: i64 = -1;
     var len: usize = root_bits + 1;
@@ -171,7 +171,7 @@ pub const kCodeLengthCodeOrder = [kCodeLengthCodes]u8{
 const kDefaultCodeLength = 8;
 const kCodeLengthRepeatCode = 16;
 
-/// Порт `ReadHuffmanCodeLengths` (dec_huffman.cc).
+/// Port of `ReadHuffmanCodeLengths` (dec_huffman.cc).
 fn readHuffmanCodeLengths(
     gpa: std.mem.Allocator,
     code_length_code_lengths: *const [kCodeLengthCodes]u8,
@@ -221,7 +221,7 @@ fn readHuffmanCodeLengths(
             if (repeat > 0) {
                 repeat -= 2;
                 repeat <<= @intCast(extra_bits);
-                // Защита от переполнения на некорректных потоках (в C++ тут UB).
+                // Overflow protection on invalid streams (UB in C++ here).
                 if (repeat > 1 << 25) return false;
             }
             repeat +%= @intCast(br.readBits(extra_bits) + 3);
@@ -243,7 +243,7 @@ fn readHuffmanCodeLengths(
     return true;
 }
 
-/// Порт `ReadSimpleCode` (dec_huffman.cc).
+/// Port of `ReadSimpleCode` (dec_huffman.cc).
 fn readSimpleCode(alphabet_size: usize, br: *BitReader, table: []HuffmanCode) bool {
     const max_bits: usize = if (alphabet_size > 1) bits.floorLog2Nonzero(alphabet_size - 1) + 1 else 0;
 
@@ -262,7 +262,7 @@ fn readSimpleCode(alphabet_size: usize, br: *BitReader, table: []HuffmanCode) bo
         }
     }
 
-    // Для 4 символов есть опция закодировать пятый.
+    // With 4 symbols there is an option to encode a fifth.
     if (num_symbols == 4) num_symbols += @intCast(br.readFixedBits(1));
 
     const swapSymbols = struct {
@@ -325,7 +325,7 @@ fn readSimpleCode(alphabet_size: usize, br: *BitReader, table: []HuffmanCode) bo
     return true;
 }
 
-/// Порт `HuffmanDecodingData` (dec_huffman.h/cc).
+/// Port of `HuffmanDecodingData` (dec_huffman.h/cc).
 pub const HuffmanDecodingData = struct {
     table: std.ArrayList(HuffmanCode) = .empty,
 
@@ -333,12 +333,12 @@ pub const HuffmanDecodingData = struct {
         self.table.deinit(gpa);
     }
 
-    /// Порт `HuffmanDecodingData::ReadFromBitStream`.
-    /// Возвращает false, если код не удалось прочитать.
+    /// Port of `HuffmanDecodingData::ReadFromBitStream`.
+    /// Returns false if the code could not be read.
     pub fn readFromBitStream(self: *HuffmanDecodingData, gpa: std.mem.Allocator, alphabet_size: usize, br: *BitReader) bool {
         if (alphabet_size > (@as(usize, 1) << kPrefixMaxBits)) return false;
 
-        // simple_code_or_skip: 1 — простой код; 0/2/3 — число пропускаемых длин.
+        // simple_code_or_skip: 1 — simple code; 0/2/3 — number of skipped lengths.
         const simple_code_or_skip: u32 = @intCast(br.readFixedBits(2));
         if (simple_code_or_skip == 1) {
             self.table.resize(gpa, 1 << kHuffmanTableBits) catch return false;
@@ -352,7 +352,7 @@ pub const HuffmanDecodingData = struct {
         var code_length_code_lengths: [kCodeLengthCodes]u8 = .{0} ** kCodeLengthCodes;
         var space: i32 = 32;
         var num_codes: usize = 0;
-        // Статический Хаффман-код для длин кода длин (brotli).
+        // Static Huffman code for the code lengths of code lengths (brotli).
         const huff = [16]HuffmanCode{
             .{ .bits = 2, .value = 0 }, .{ .bits = 2, .value = 4 }, .{ .bits = 2, .value = 3 }, .{ .bits = 3, .value = 2 },
             .{ .bits = 2, .value = 0 }, .{ .bits = 2, .value = 4 }, .{ .bits = 2, .value = 3 }, .{ .bits = 4, .value = 1 },
@@ -388,7 +388,7 @@ pub const HuffmanDecodingData = struct {
         return true;
     }
 
-    /// Порт `HuffmanDecodingData::ReadSymbol`.
+    /// Port of `HuffmanDecodingData::ReadSymbol`.
     pub fn readSymbol(self: *const HuffmanDecodingData, br: *BitReader) u16 {
         var table: []const HuffmanCode = self.table.items;
         table = table[br.peekBits(kHuffmanTableBits)..];
@@ -405,10 +405,10 @@ pub const HuffmanDecodingData = struct {
 };
 
 // ---------------------------------------------------------------------------
-// Вспомогательный канонический кодировщик (для тестов).
+// Helper canonical encoder (for tests).
 // ---------------------------------------------------------------------------
 
-/// Канонические коды Хаффмана по длинам (порядок: длина, затем номер символа).
+/// Canonical Huffman codes by lengths (order: length, then symbol number).
 pub fn canonicalCodes(code_lengths: []const u8, codes: []u32) void {
     var next_code: [kPrefixMaxBits + 2]u32 = .{0} ** (kPrefixMaxBits + 2);
     var bl_count: [kPrefixMaxBits + 2]u32 = .{0} ** (kPrefixMaxBits + 2);
@@ -437,9 +437,9 @@ pub inline fn reverseBits(value: u32, n_bits: usize) u32 {
     return r;
 }
 
-/// Построить длины кода Хаффмана по частотам (для тестового энкодера).
-/// Простая O(n^2) реализация слияния двух минимальных; для тестовых
-/// алфавитов (<= 4096 символов) этого достаточно.
+/// Build Huffman code lengths from frequencies (for the test encoder).
+/// A simple O(n^2) merge-of-two-minima implementation; good enough for test
+/// alphabets (<= 4096 symbols).
 pub fn huffmanCodeLengths(gpa: std.mem.Allocator, freqs: []const u32, lengths: []u8) !void {
     @memset(lengths, 0);
     const Node = struct { weight: u64, left: i32 = -1, right: i32 = -1, sym: i32 = -1 };
@@ -459,7 +459,7 @@ pub fn huffmanCodeLengths(gpa: std.mem.Allocator, freqs: []const u32, lengths: [
         return;
     }
     while (active.items.len > 1) {
-        // Найти два минимальных по весу активных узла.
+        // Find the two smallest active nodes by weight.
         var m1: usize = 0;
         var m2: usize = 1;
         if (nodes.items[active.items[m1]].weight > nodes.items[active.items[m2]].weight) {
@@ -489,7 +489,7 @@ pub fn huffmanCodeLengths(gpa: std.mem.Allocator, freqs: []const u32, lengths: [
         const n2 = active.items[m2];
         const w = nodes.items[n1].weight + nodes.items[n2].weight;
         try nodes.append(gpa, .{ .weight = w, .left = @intCast(n1), .right = @intCast(n2) });
-        // Заменить i1 новым узлом, удалить i2 (порядок не важен).
+        // Replace i1 with the new node, remove i2 (the order does not matter).
         active.items[m1] = nodes.items.len - 1;
         _ = active.swapRemove(m2);
     }
@@ -518,8 +518,8 @@ pub fn huffmanCodeLengths(gpa: std.mem.Allocator, freqs: []const u32, lengths: [
     }
 }
 
-/// Записать prefix-код (заголовок) в Brotli-формате: простой код при <= 4
-/// ненулевых символах, иначе сложный код с code-length-кодом.
+/// Write a prefix code (header) in Brotli format: a simple code for <= 4
+/// non-zero symbols, otherwise a complex code with a code-length code.
 pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: usize, code_lengths: []const u8) !void {
     _ = gpa;
     var nonzero: usize = 0;
@@ -527,20 +527,20 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
         if (l != 0) nonzero += 1;
     }
     if (nonzero == 0) {
-        // Пустой код не используется; сюда не должны попадать.
+        // An empty code is not used; we should never get here.
         return error.EmptyPrefixCode;
     }
     if (nonzero <= 4) {
-        // Простой код (RFC 7932 §9.6.2): 2 бита = 1, затем NSYM-1 (2 бита),
-        // символы, опционально 5-й (только для NSYM=4).
+        // Simple code (RFC 7932 §9.6.2): 2 bits = 1, then NSYM-1 (2 bits),
+        // symbols, optionally a 5th (only for NSYM=4).
         //
-        // Декодер даёт ПЕРВОМУ записанному символу самый короткий код:
-        //   NSYM=1: длина 0 (вырожденный код);
+        // The decoder gives the FIRST written symbol the shortest code:
+        //   NSYM=1: length 0 (degenerate code);
         //   NSYM=2: (1, 1);
         //   NSYM=3: (1, 2, 2);
-        //   NSYM=4: (2, 2, 2, 2) либо (1, 2, 3, 3) — пятый бит.
-        // Поэтому символы пишутся в порядке (длина, id); если длины не
-        // образуют допустимую форму — уходим в сложный код.
+        //   NSYM=4: (2, 2, 2, 2) or (1, 2, 3, 3) — the fifth bit.
+        // Therefore symbols are written in (length, id) order; if the lengths
+        // do not form a valid shape, fall back to the complex code.
         var syms: [4]u16 = .{ 0, 0, 0, 0 };
         var lens: [4]u8 = .{ 0, 0, 0, 0 };
         var k: usize = 0;
@@ -551,7 +551,7 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
                 k += 1;
             }
         }
-        // Устойчивая сортировка по (длина, id): исходный порядок уже по id.
+        // Stable sort by (length, id): the original order is already by id.
         for (1..k) |i| {
             var j = i;
             while (j > 0 and lens[j] < lens[j - 1]) : (j -= 1) {
@@ -563,9 +563,9 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
         var simple_ok = true;
         var extra5: u1 = 0;
         switch (nsym) {
-            // NSYM=1 — вырожденный код: символ читается нулём бит независимо
-            // от записанной длины (brotli-семантика; huffmanCodeLengths для
-            // одного символа выдаёт длину 0).
+            // NSYM=1 — a degenerate code: the symbol is read with zero bits
+            // regardless of the written length (brotli semantics;
+            // huffmanCodeLengths produces length 0 for a single symbol).
             1 => simple_ok = true,
             2 => simple_ok = lens[0] == 1 and lens[1] == 1,
             3 => simple_ok = lens[0] == 1 and lens[1] == 2 and lens[2] == 2,
@@ -593,19 +593,19 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
             return;
         }
     }
-    // Сложный код: 2 бита = 0 (без пропусков), затем длины code-length-кода
-    // через статическую таблицу dec_huffman.cc, затем сами длины.
+    // Complex code: 2 bits = 0 (no skips), then the code-length-code lengths
+    // via the static table from dec_huffman.cc, then the lengths themselves.
     w.write(2, 0);
-    // Фиксированная схема code-length-кода: символы 1..4 -> длина 3,
-    // символы 0 и 5 -> длина 4, символы 6..17 -> длина 5.
-    // Проверка Крафта: 4/8 + 2/16 + 12/32 = 1 (полный код).
+    // Fixed code-length-code scheme: symbols 1..4 -> length 3,
+    // symbols 0 and 5 -> length 4, symbols 6..17 -> length 5.
+    // Kraft check: 4/8 + 2/16 + 12/32 = 1 (a complete code).
     const enc: [6][2]usize = .{
-        .{ 2, 0 }, // значение 0
-        .{ 4, 7 }, // значение 1
-        .{ 3, 3 }, // значение 2
-        .{ 2, 2 }, // значение 3
-        .{ 2, 1 }, // значение 4
-        .{ 4, 15 }, // значение 5
+        .{ 2, 0 }, // value 0
+        .{ 4, 7 }, // value 1
+        .{ 3, 3 }, // value 2
+        .{ 2, 2 }, // value 3
+        .{ 2, 1 }, // value 4
+        .{ 4, 15 }, // value 5
     };
     var clcl: [kCodeLengthCodes]u8 = undefined;
     for (0..kCodeLengthCodes) |i| {
@@ -613,16 +613,16 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
         clcl[i] = if (sym >= 1 and sym <= 4) 3 else if (sym == 0 or sym == 5) 4 else 5;
         w.write(enc[clcl[i]][0], enc[clcl[i]][1]);
     }
-    // Канонические коды для code-length-кода: длины должны быть
-    // проиндексованы НОМЕРОМ СИМВОЛА (0..17), а не порядком эмиссии.
+    // Canonical codes for the code-length code: lengths must be indexed by
+    // SYMBOL NUMBER (0..17), not by emission order.
     var sym_lens: [kCodeLengthCodes]u8 = undefined;
     for (0..kCodeLengthCodes) |s| {
         sym_lens[s] = if (s >= 1 and s <= 4) 3 else if (s == 0 or s == 5) 4 else 5;
     }
     var clcl_codes: [kCodeLengthCodes]u32 = undefined;
     canonicalCodes(&sym_lens, &clcl_codes);
-    // Пишем длины символов алфавита (только до последнего ненулевого);
-    // декодер сам дополнит нулями после исчерпания места (space == 0).
+    // Write the alphabet symbol lengths (only up to the last non-zero);
+    // the decoder pads with zeros on its own once space is exhausted (space == 0).
     var last: usize = 0;
     for (code_lengths, 0..) |l, i| {
         if (l != 0) last = i;
@@ -630,29 +630,29 @@ pub fn writePrefixCodeHeader(gpa: std.mem.Allocator, w: anytype, alphabet_size: 
     for (0..last + 1) |sym| {
         const l = code_lengths[sym];
         std.debug.assert(l < kCodeLengthCodes);
-        // Длина кода символа l в code-length-алфавите — sym_lens[l].
+        // The code length of symbol l in the code-length alphabet is sym_lens[l].
         const nb = sym_lens[l];
         w.write(nb, reverseBits(clcl_codes[l], nb));
     }
 }
 
 // ---------------------------------------------------------------------------
-// Тесты
+// Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "prefix code: простой код NSYM=2 round trip" {
+test "prefix code: simple code NSYM=2 round trip" {
     const gpa = testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
     var w = BitWriter.init(gpa);
     defer w.deinit();
-    // Простой код с 2 символами {5, 2}: таблица сортирует пару по возрастанию.
+    // Simple code with 2 symbols {5, 2}: the table sorts the pair ascending.
     w.write(2, 1); // simple
     w.write(2, 1); // nsym = 2
     w.write(8, 5); // alphabet_size = 256 -> max_bits = 8
     w.write(8, 2);
-    w.write(1, 1); // бит 1 -> второй символ пары (5)
+    w.write(1, 1); // bit 1 -> the second symbol of the pair (5)
     w.zeroPadToByte(); const bytes = try w.takeBytes();
     defer gpa.free(bytes);
 
@@ -664,10 +664,10 @@ test "prefix code: простой код NSYM=2 round trip" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "prefix code: сложный код round trip" {
+test "prefix code: complex code round trip" {
     const gpa = testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
-    // Полный код (Крафт: 2/4 + 3/8 + 1/16 + 2/32 = 1).
+    // Complete code (Kraft: 2/4 + 3/8 + 1/16 + 2/32 = 1).
     const lengths = [_]u8{ 2, 2, 3, 3, 3, 4, 5, 5 };
     var w = BitWriter.init(gpa);
     defer w.deinit();
@@ -691,17 +691,17 @@ test "prefix code: сложный код round trip" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "prefix code: RLE repeat-prev в ReadHuffmanCodeLengths" {
+test "prefix code: RLE repeat-prev in ReadHuffmanCodeLengths" {
     const gpa = testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
-    // Полный код из 8 символов: [3 x 8] (Kraft: 8/8 = 1). Пишем через
-    // repeat-prev: первые 3 тройки символом 3, затем repeat-prev на 5 троек:
-    // repeat = 3 + extra; нужен delta = 5 -> extra = 2 (3 + 2 = 5).
+    // Complete code of 8 symbols: [3 x 8] (Kraft: 8/8 = 1). We write it via
+    // repeat-prev: the first 3 triplets with symbol 3, then repeat-prev for
+    // 5 more triplets: repeat = 3 + extra; we need delta = 5 -> extra = 2 (3 + 2 = 5).
     var lengths: [8]u8 = .{3} ** 8;
     _ = &lengths;
     var w = BitWriter.init(gpa);
     defer w.deinit();
-    w.write(2, 0); // сложный код
+    w.write(2, 0); // complex code
     const enc: [6][2]usize = .{ .{ 2, 0 }, .{ 4, 7 }, .{ 3, 3 }, .{ 2, 2 }, .{ 2, 1 }, .{ 4, 15 } };
     var clcl: [kCodeLengthCodes]u8 = undefined;
     for (0..kCodeLengthCodes) |i| {
@@ -715,15 +715,15 @@ test "prefix code: RLE repeat-prev в ReadHuffmanCodeLengths" {
     }
     var clcl_codes: [kCodeLengthCodes]u32 = undefined;
     canonicalCodes(&sym_lens, &clcl_codes);
-    // Три тройки символом "3":
+    // Three triplets with symbol "3":
     w.write(3, reverseBits(clcl_codes[3], 3));
     w.write(3, reverseBits(clcl_codes[3], 3));
     w.write(3, reverseBits(clcl_codes[3], 3));
-    // repeat-prev (символ 16): extra = 2 бита, значение 2 => 5 повторов.
+    // repeat-prev (symbol 16): extra = 2 bits, value 2 => 5 repeats.
     w.write(5, reverseBits(clcl_codes[16], 5));
     w.write(2, 2);
-    // Итого 3 + 5 = 8 символов со значением 3; space: 8 * (32768>>3) = 32768 ✓.
-    // Канонические коды: символы 0..7 получают коды 0..7 длины 3.
+    // Total 3 + 5 = 8 symbols with value 3; space: 8 * (32768>>3) = 32768 ✓.
+    // Canonical codes: symbols 0..7 get codes 0..7 of length 3.
     for (0..8) |sym| {
         w.write(3, reverseBits(@intCast(sym), 3));
     }
@@ -740,7 +740,7 @@ test "prefix code: RLE repeat-prev в ReadHuffmanCodeLengths" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "buildHuffmanTable: единственный символ" {
+test "buildHuffmanTable: single symbol" {
     const gpa = testing.allocator;
     var counts: [16]u16 = .{0} ** 16;
     counts[1] = 1;
@@ -752,12 +752,12 @@ test "buildHuffmanTable: единственный символ" {
     try testing.expectEqual(@as(u16, 0), table[0].value);
 }
 
-test "huffmanCodeLengths: полный код" {
+test "huffmanCodeLengths: complete code" {
     const gpa = testing.allocator;
     const freqs = [_]u32{ 10, 2, 3, 1, 8, 2, 1, 5 };
     var lengths: [8]u8 = undefined;
     try huffmanCodeLengths(gpa, &freqs, &lengths);
-    // Проверка Крафта: сумма 2^-len == 1.
+    // Kraft check: the sum of 2^-len == 1.
     var kraft: u32 = 0;
     var max_len: usize = 0;
     for (lengths) |l| {
@@ -766,7 +766,7 @@ test "huffmanCodeLengths: полный код" {
     }
     try testing.expectEqual(@as(u32, 1) << kPrefixMaxBits, kraft);
     try testing.expect(max_len <= kPrefixMaxBits);
-    // Кодируем и декодируем.
+    // Encode and decode.
     const BitWriter = @import("bits").bit_io.BitWriter;
     var w = BitWriter.init(gpa);
     defer w.deinit();
@@ -789,7 +789,7 @@ test "huffmanCodeLengths: полный код" {
     try testing.expect(br.allReadsWithinBounds());
 }
 
-test "prefix code: простой код NSYM=1 (нулевые биты на символ)" {
+test "prefix code: simple code NSYM=1 (zero bits per symbol)" {
     const gpa = testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
     var lengths = [_]u8{0} ** 300;
@@ -804,7 +804,7 @@ test "prefix code: простой код NSYM=1 (нулевые биты на с
     defer data.deinit(gpa);
     try testing.expect(data.readFromBitStream(gpa, 300, &br));
     for (0..5) |_| {
-        // Единственный символ кодируется нулём бит.
+        // The single symbol is encoded with zero bits.
         try testing.expectEqual(@as(u16, 42), data.readSymbol(&br));
     }
     try testing.expect(br.allReadsWithinBounds());

@@ -1,10 +1,11 @@
-//! Порт гибридного целочисленного кодирования из `lib/jxl/dec_ans.h`
-//! (`HybridUintConfig`, `ReadHybridUintConfig`) и `dec_ans.cc`
+//! Port of hybrid integer encoding from `lib/jxl/dec_ans.h`
+//! (`HybridUintConfig`, `ReadHybridUintConfig`) and `dec_ans.cc`
 //! (`DecodeUintConfig`).
 //!
-//! Схема: числа < split_token получают выделенный токен; для остальных
-//! токен кодирует (число бит) + msb_in_token старших бит мантиссы +
-//! lsb_in_token младших бит, а остаток идёт в поток как «nibbles».
+//! Scheme: values < split_token get a dedicated token; for other values the
+//! token encodes (bit count) + msb_in_token top bits of the mantissa +
+//! lsb_in_token bottom bits, while the remainder goes to the stream as
+//! "nibbles".
 
 const std = @import("std");
 const bits = @import("bits").bits;
@@ -16,7 +17,7 @@ pub const HybridUintConfig = struct {
     msb_in_token: u32 = 2,
     lsb_in_token: u32 = 0,
 
-    /// Порт конструктора `HybridUintConfig(split_exponent, msb_in_token, lsb_in_token)`.
+    /// Port of the `HybridUintConfig(split_exponent, msb_in_token, lsb_in_token)` constructor.
     pub fn init(split_exponent: u32, msb_in_token: u32, lsb_in_token: u32) HybridUintConfig {
         std.debug.assert(split_exponent >= msb_in_token + lsb_in_token);
         return .{
@@ -33,7 +34,7 @@ pub const HybridUintConfig = struct {
         bits: u32 = 0,
     };
 
-    /// Порт `HybridUintConfig::Encode`.
+    /// Port of `HybridUintConfig::Encode`.
     pub fn encode(self: HybridUintConfig, value: u32) Token {
         if (value < self.split_token) {
             return .{ .token = value, .nbits = 0, .bits = 0 };
@@ -56,19 +57,20 @@ pub const HybridUintConfig = struct {
         return (@as(u32, 1) << @intCast(self.lsb_in_token)) - 1;
     }
 
-    /// Порт `ANSSymbolReader::ReadHybridUintConfig(config, token, br)`:
-    /// по токену и «nibbles», прочитанным из битстрима, восстанавливает число.
+    /// Port of `ANSSymbolReader::ReadHybridUintConfig(config, token, br)`:
+    /// reconstructs the value from the token and the "nibbles" read from the
+    /// bitstream.
     pub fn readValue(self: HybridUintConfig, token: u32, br: *BitReader) u32 {
         const split_token: u32 = self.split_token;
         const msb_in_token: u32 = self.msb_in_token;
         const lsb_in_token: u32 = self.lsb_in_token;
         const split_exponent: u32 = self.split_exponent;
-        // Быстрый путь гибридного декодирования.
+        // Fast path for hybrid decoding.
         if (token < split_token) return token;
         var nbits: u32 = split_exponent - (msb_in_token + lsb_in_token) +
             ((token - split_token) >> @intCast(msb_in_token + lsb_in_token));
-        // ReadBits поддерживает максимум 32 бита; ограничиваем nbits,
-        // как это делает libjxl (битстрим в этом месте некорректен).
+        // ReadBits supports at most 32 bits; clamp nbits the same way
+        // libjxl does (the bitstream is invalid at this point).
         nbits &= 31;
         const low: u32 = token & ((@as(u32, 1) << @intCast(lsb_in_token)) - 1);
         const tok: u32 = token >> @intCast(lsb_in_token);
@@ -81,14 +83,14 @@ pub const HybridUintConfig = struct {
     }
 };
 
-/// Порт `DecodeUintConfig` (dec_ans.cc): читает конфигурацию из битстрима.
+/// Port of `DecodeUintConfig` (dec_ans.cc): reads the configuration from the bitstream.
 pub fn decodeUintConfig(log_alpha_size: usize, br: *BitReader) !HybridUintConfig {
     br.refill();
     const split_exponent: u32 = @intCast(br.readBits(bits.ceilLog2Nonzero(log_alpha_size + 1)));
     var msb_in_token: u32 = 0;
     var lsb_in_token: u32 = 0;
     if (split_exponent != log_alpha_size) {
-        // иначе msb/lsb не имеют значения.
+        // otherwise msb/lsb are irrelevant.
         var nbits = bits.ceilLog2Nonzero(split_exponent + 1);
         msb_in_token = @intCast(br.readBits(nbits));
         if (msb_in_token > split_exponent) {
@@ -104,12 +106,12 @@ pub fn decodeUintConfig(log_alpha_size: usize, br: *BitReader) !HybridUintConfig
 }
 
 // ---------------------------------------------------------------------------
-// Тесты
+// Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "HybridUintConfig: golden-векторы из комментария dec_ans.h" {
+test "HybridUintConfig: golden vectors from the dec_ans.h comment" {
     // Example with split_exponent = 4, msb_in_token = 2, lsb_in_token = 0.
     const cfg = HybridUintConfig.init(4, 2, 0);
 
@@ -179,7 +181,7 @@ test "HybridUintConfig: round trip encode/readValue" {
         HybridUintConfig.init(15, 2, 2),
     };
     for (configs) |cfg| {
-        // Все значения до 1<<16 плюс крупные границы.
+        // All values up to 1<<16 plus large boundary values.
         var sweep: [65545]u64 = undefined;
         var count: usize = 0;
         var value: u64 = 0;
@@ -193,7 +195,7 @@ test "HybridUintConfig: round trip encode/readValue" {
         }
         for (sweep[0..count]) |v| {
             const t = cfg.encode(@intCast(v));
-            // Кладём биты в буфер вручную и читаем их обратно.
+            // Put the bits into a buffer manually and read them back.
             var buf: [16]u8 = .{0} ** 16;
             var bitpos: usize = 0;
             for (0..t.nbits) |i| {
@@ -209,11 +211,11 @@ test "HybridUintConfig: round trip encode/readValue" {
     }
 }
 
-test "decodeUintConfig: round trip через битстрим" {
+test "decodeUintConfig: round trip through the bitstream" {
     const gpa = testing.allocator;
     const BitWriter = @import("bits").bit_io.BitWriter;
-    // Замечание: конфигурация с split_exponent == log_alpha_size кодирует
-    // msb/lsb нулями (они не читаются), как в libjxl.
+    // Note: a configuration with split_exponent == log_alpha_size encodes
+    // msb/lsb as zeros (they are not read), as in libjxl.
     const configs = [_]HybridUintConfig{
         HybridUintConfig.init(4, 2, 0),
         HybridUintConfig.init(0, 0, 0),
@@ -221,7 +223,7 @@ test "decodeUintConfig: round trip через битстрим" {
         HybridUintConfig.init(9, 9, 0),
         HybridUintConfig.init(15, 0, 0),
     };
-    // Пишем для log_alpha_size = 15: split_exponent занимает ceilLog2(16) = 4 бита.
+    // We write for log_alpha_size = 15: split_exponent takes ceilLog2(16) = 4 bits.
     var w = BitWriter.init(gpa);
     defer w.deinit();
     for (configs) |cfg| {

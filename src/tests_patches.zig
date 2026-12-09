@@ -6,9 +6,9 @@
 
 const std = @import("std");
 
-const pixel_mod = @import("../codec/pixel.zig");
-const encoder = @import("../codec/encoder.zig");
-const decoder = @import("../codec/decoder.zig");
+const pixel_mod = @import("codec/pixel.zig");
+const encoder = @import("codec/encoder.zig");
+const decoder = @import("codec/decoder.zig");
 const bit_io = @import("bits").bit_io;
 const size_mod = @import("headers").size;
 const metadata_mod = @import("headers").metadata;
@@ -774,6 +774,6 @@ test "patch fp32: search skipped (libjxl gate bits_per_sample <= 16)" {
 }
 
 test {
-    _ = @import("dictionary.zig");
-    _ = @import("enc_patches.zig");
+    _ = @import("patches").dictionary;
+    _ = @import("patches").enc_patches;
 }

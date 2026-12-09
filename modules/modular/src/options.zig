@@ -1,5 +1,5 @@
-//! Порт `lib/jxl/modular/options.h` (типы свойств и предикторов) и
-//! констант из `lib/jxl/modular/encoding/context_predict.h`.
+//! Port of `lib/jxl/modular/options.h` (property and predictor types) and
+//! constants from `lib/jxl/modular/encoding/context_predict.h`.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -7,12 +7,12 @@ const common = @import("common.zig");
 pub const pixel_type = common.pixel_type;
 pub const pixel_type_w = common.pixel_type_w;
 
-/// Порт `PropertyVal` / `Properties` (options.h).
+/// Port of `PropertyVal` / `Properties` (options.h).
 pub const PropertyVal = i32;
-/// Свойства — изменяемый срез, принадлежащий вызывающему коду.
+/// Properties — a mutable slice owned by the calling code.
 pub const Properties = []PropertyVal;
 
-/// Порт `enum class Predictor` (options.h).
+/// Port of `enum class Predictor` (options.h).
 pub const Predictor = enum(u8) {
     zero = 0,
     left = 1,
@@ -28,9 +28,9 @@ pub const Predictor = enum(u8) {
     average2 = 11,
     average3 = 12,
     average4 = 13,
-    // Следующие предикторы — только для энкодера.
-    best = 14, // лучший из Gradient и Weighted
-    variable = 15, // построить лучшее дерево по предикторам
+    // The following predictors are encoder-only.
+    best = 14, // best of Gradient and Weighted
+    variable = 15, // build the best tree over the predictors
     _,
 
     pub const undefined_predictor: Predictor = @enumFromInt(0xFF);
@@ -41,30 +41,30 @@ pub const kNumModularPredictors: usize = @intFromEnum(Predictor.average4) + 1;
 /// kNumModularEncoderPredictors = Variable + 1.
 pub const kNumModularEncoderPredictors: usize = @intFromEnum(Predictor.variable) + 1;
 
-/// Порт `kNumStaticProperties = 2` (channel, group_id).
+/// Port of `kNumStaticProperties = 2` (channel, group_id).
 pub const kNumStaticProperties = 2;
 
-/// Порт `StaticPropRange`.
+/// Port of `StaticPropRange`.
 pub const StaticPropRange = [kNumStaticProperties][2]u32;
 
-/// Порт `ModularMultiplierInfo`.
+/// Port of `ModularMultiplierInfo`.
 pub const ModularMultiplierInfo = struct {
     range: StaticPropRange,
     multiplier: u32,
 };
 
-// --- Константы контекстного предсказания (context_predict.h) ---
+// --- Context prediction constants (context_predict.h) ---
 
-/// Число свойств на ссылочный канал (|v|, v, |v-pred|, v-pred).
+/// Number of properties per referenced channel (|v|, v, |v-pred|, v-pred).
 pub const kExtraPropsPerChannel = 4;
 /// kNumNonrefProperties = kNumStaticProperties + 13 + weighted::kNumProperties.
 pub const kNumNonrefProperties = kNumStaticProperties + 13 + 1;
-/// Индекс свойства взвешенного предиктора (макс. |ошибка| соседей).
+/// Index of the weighted-predictor property (max |error| of neighbors).
 pub const kWPProp: usize = kNumNonrefProperties - 1; // 15
-/// Индекс "локального градиента" (left + top - topleft).
+/// Index of the "local gradient" property (left + top - topleft).
 pub const kGradientProp: usize = 9;
 
-/// Порт `ModularOptions::TreeMode`.
+/// Port of `ModularOptions::TreeMode`.
 pub const TreeMode = enum {
     gradient_only,
     wp_only,
@@ -72,27 +72,27 @@ pub const TreeMode = enum {
     default,
 };
 
-/// Порт `ModularOptions` (сокращённый: только поля, нужные enc_ma).
+/// Port of `ModularOptions` (trimmed: only the fields needed by enc_ma).
 pub const ModularOptions = struct {
-    /// Останов при канале больше этого размера (используется при сборе
-    /// образцов, CollectPixelSamples).
+    /// Stop at channels larger than this size (used while collecting
+    /// samples, CollectPixelSamples).
     max_chan_size: usize = 0xFFFFFF,
-    /// Доля пикселей, просматриваемых для обучения MA-дерева.
+    /// Fraction of pixels sampled for MA tree training.
     nb_repeats: f32 = 0.5,
-    /// Максимум свойств предыдущих каналов.
+    /// Maximum number of previous-channel properties.
     max_properties: u32 = 0,
-    /// Альтернативные эвристики; по умолчанию {0, 1, 15, 9, 10, 11, 12, 13}.
+    /// Alternative heuristics; default {0, 1, 15, 9, 10, 11, 12, 13}.
     splitting_heuristics_properties: []const u32 = &.{ 0, 1, 15, 9, 10, 11, 12, 13 },
     splitting_heuristics_node_threshold: f32 = 96,
     max_property_values: usize = 32,
-    /// Предиктор для каждого канала.
+    /// Predictor per channel.
     predictor: Predictor = Predictor.undefined_predictor,
     wp_mode: i32 = 0,
     fast_decode_multiplier: f32 = 1.01,
     wp_tree_mode: TreeMode = .default,
 };
 
-test "Predictor: значения перечисления совпадают с C++" {
+test "Predictor: enum values match C++" {
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(Predictor.zero));
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Predictor.left));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(Predictor.top));

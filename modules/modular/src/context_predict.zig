@@ -1,11 +1,11 @@
-//! Порт `lib/jxl/modular/encoding/context_predict.h` — контекстное
-//! предсказание модульного режима JPEG XL:
-//!  * namespace weighted: Header (WeightedPredictorHeader) и State
-//!    (самокорректирующийся взвешенный предиктор);
-//!  * FlatDecisionNode / MATreeLookup — плоское дерево с обходом по два узла;
+//! Port of `lib/jxl/modular/encoding/context_predict.h` — context prediction
+//! of the JPEG XL modular mode:
+//!  * namespace weighted: Header (WeightedPredictorHeader) and State
+//!    (the self-correcting weighted predictor);
+//!  * FlatDecisionNode / MATreeLookup — a flat tree traversed two nodes at a time;
 //!  * ClampedGradient, Select;
-//!  * PrecomputeReferences — свойства предыдущих каналов;
-//!  * detail.Predict с comptime-режимами (kUseTree/kUseWP/...) и обёртки.
+//!  * PrecomputeReferences — properties from previous channels;
+//!  * detail.Predict with comptime modes (kUseTree/kUseWP/...) and wrappers.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -39,9 +39,9 @@ pub const weighted = struct {
     pub const kPredictionRound: i64 = ((1 << kPredExtraBits) >> 1) - 1;
     pub const kNumProperties = 1;
 
-    /// Порт `weighted::Header` (WeightedPredictorHeader).
-    /// Битстрим (Bundle): 1 бит all_default; иначе 5,5,7,7,7,0,0 бит для
-    /// p1C..p3Ce и 4x4 бит для w[0..3].
+    /// Port of `weighted::Header` (WeightedPredictorHeader).
+    /// Bitstream (Bundle): 1 bit all_default; otherwise 5,5,7,7,7,0,0 bits for
+    /// p1C..p3Ce and 4x4 bits for w[0..3].
     pub const Header = struct {
         all_default: bool = true,
         p1C: pixel_type = 16,
@@ -55,15 +55,15 @@ pub const weighted = struct {
 
         pub const defaults = Header{};
 
-        /// Порт Bundle::Read + VisitFields.
+        /// Port of Bundle::Read + VisitFields.
         pub fn read(br: *BitReader) !Header {
             var h = Header{};
-            // visitor->AllDefault: 1 бит; 1 = все поля по умолчанию.
+            // visitor->AllDefault: 1 bit; 1 = all fields default.
             h.all_default = (br.readBits(1)) != 0;
             if (h.all_default) {
                 return defaults;
             }
-            // Все семь полей — Bits(5) (visit_p в libjxl фиксирует 5 бит).
+            // All seven fields are Bits(5) (visit_p in libjxl fixes 5 bits).
             h.p1C = try visit_p(br, 16, 5);
             h.p2C = try visit_p(br, 10, 5);
             h.p3Ca = try visit_p(br, 7, 5);
@@ -79,7 +79,7 @@ pub const weighted = struct {
             return h;
         }
 
-        /// Порт Bundle::Write + VisitFields.
+        /// Port of Bundle::Write + VisitFields.
         pub fn write(
             self: *const Header,
             gpa: std.mem.Allocator,
@@ -87,7 +87,7 @@ pub const weighted = struct {
         ) !void {
             _ = gpa;
             const is_default = std.meta.eql(self.*, defaults);
-            // Бит all_default: 1 = все поля по умолчанию.
+            // all_default bit: 1 = all fields default.
             w.write(1, @intFromBool(is_default));
             if (is_default) return;
             w.write(5, @intCast(self.p1C));
@@ -110,22 +110,22 @@ pub const weighted = struct {
         ) !pixel_type {
             const up: u64 = br.readBits(nbits);
             const v: pixel_type = @intCast(up);
-            // При nbits == 0 значение обязано совпадать с дефолтом.
+            // With nbits == 0 the value must match the default.
             if (nbits == 0) return default_val;
             return v;
         }
     };
 
-    /// Порт `weighted::State`.
+    /// Port of `weighted::State`.
     pub const State = struct {
         prediction: [kNumPredictors]pixel_type_w = .{ 0, 0, 0, 0 },
-        /// До удаления добавленных бит (kPredExtraBits).
+        /// Before removing the added bits (kPredExtraBits).
         pred: pixel_type_w = 0,
         pred_errors: [kNumPredictors][]u32 = undefined,
         @"error": []i32 = &.{},
         header: *const Header,
 
-        // Приближение деления на числа 1..64: divlookup[i] = (1 << 24) / (i + 1).
+        // Approximation of division by 1..64: divlookup[i] = (1 << 24) / (i + 1).
         const divlookup = [64]u32{
             16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152,
             1864135,  1677721, 1525201, 1398101, 1290555, 1198372, 1118481, 1048576,
@@ -145,8 +145,8 @@ pub const weighted = struct {
         ) !State {
             _ = ysize;
             var st = State{ .header = header };
-            // Дополнительный отступ, чтобы избежать выхода за границы;
-            // место на две строки данных.
+            // Extra padding to avoid out-of-bounds access;
+            // room for two rows of data.
             for (&st.pred_errors) |*pe| {
                 pe.* = try gpa.alloc(u32, (xsize + 2) * 2);
                 @memset(pe.*, 0);
@@ -162,12 +162,12 @@ pub const weighted = struct {
         }
 
         inline fn addBits(x: pixel_type_w) pixel_type_w {
-            // C++: static_cast<uint64_t>(x) << kPredExtraBits (старшие биты
-            // теряются намеренно) — в Zig эквивалентно умножению с заворачиванием.
+            // C++: static_cast<uint64_t>(x) << kPredExtraBits (the high bits
+            // are dropped intentionally) — in Zig this equals wrapping multiply.
             return x *% (1 << kPredExtraBits);
         }
 
-        /// Порт `ErrorWeight`: приближение 4 + (maxweight << 24) / (x + 1).
+        /// Port of `ErrorWeight`: approximation of 4 + (maxweight << 24) / (x + 1).
         inline fn errorWeight(self: *const State, x: u64, maxweight: u32) u32 {
             _ = self;
             var shift: i32 = @intCast(bits.floorLog2Nonzero(x +% 1));
@@ -179,8 +179,8 @@ pub const weighted = struct {
             return 4 +% ((maxweight *% divlookup[di]) >> shd);
         }
 
-        /// Порт `WeightedAverage`: взвешенное среднее без деления.
-        /// Веса должны в сумме давать не менее 16.
+        /// Port of `WeightedAverage`: weighted average without division.
+        /// The weights must sum to at least 16.
         inline fn weightedAverage(
             self: *const State,
             p: *const [kNumPredictors]pixel_type_w,
@@ -191,13 +191,13 @@ pub const weighted = struct {
             var weight_sum: u32 = 0;
             for (w) |wi| weight_sum +%= wi;
             std.debug.assert(weight_sum > 15);
-            const log_weight: u5 = @intCast(bits.floorLog2Nonzero(weight_sum)); // минимум 4
+            const log_weight: u5 = @intCast(bits.floorLog2Nonzero(weight_sum)); // at least 4
             weight_sum = 0;
             for (&w) |*wi| {
                 wi.* >>= log_weight - 4;
                 weight_sum +%= wi.*;
             }
-            // Для округления.
+            // For rounding.
             var sum: pixel_type_w = @as(pixel_type_w, weight_sum >> 1) - 1;
             for (w, 0..) |wi, i| {
                 sum += p[i] * @as(pixel_type_w, wi);
@@ -205,7 +205,7 @@ pub const weighted = struct {
             return (sum *% @as(pixel_type_w, divlookup[weight_sum - 1])) >> 24;
         }
 
-        /// Порт `weighted::State::Predict<compute_properties>`.
+        /// Port of `weighted::State::Predict<compute_properties>`.
         pub fn predict(
             self: *State,
             comptime compute_properties: bool,
@@ -227,8 +227,8 @@ pub const weighted = struct {
             const pos_NW = if (x > 0) pos_N - 1 else pos_N;
             var weights: [kNumPredictors]u32 = undefined;
             for (0..kNumPredictors) |i| {
-                // pred_errors[pos_N] содержит и ошибку пикселя W;
-                // pred_errors[pos_NW] — и ошибку пикселя WW.
+                // pred_errors[pos_N] also contains the error of pixel W;
+                // pred_errors[pos_NW] — also the error of pixel WW.
                 weights[i] = self.pred_errors[i][pos_N] +% self.pred_errors[i][pos_NE] +% self.pred_errors[i][pos_NW];
                 weights[i] = self.errorWeight(weights[i], self.header.w[i]);
             }
@@ -265,19 +265,19 @@ pub const weighted = struct {
 
             self.pred = self.weightedAverage(&self.prediction, weights);
 
-            // Если у всех трёх одинаковый знак — клэмпинг не нужен.
+            // If all three have the same sign, no clamping is needed.
             if (((teN ^ teW) | (teN ^ teNW)) > 0) {
                 return (self.pred +% kPredictionRound) >> kPredExtraBits;
             }
 
-            // Иначе клэмп к min/max соседних пикселей (W, NE, N).
+            // Otherwise clamp to min/max of the neighboring pixels (W, NE, N).
             const mx = @max(W, @max(NE, N));
             const mn = @min(W, @min(NE, N));
             self.pred = @max(mn, @min(mx, self.pred));
             return (self.pred +% kPredictionRound) >> kPredExtraBits;
         }
 
-        /// Порт `weighted::State::UpdateErrors`.
+        /// Port of `weighted::State::UpdateErrors`.
         pub fn updateErrors(
             self: *State,
             val_in: pixel_type_w,
@@ -293,17 +293,17 @@ pub const weighted = struct {
                 const err: u32 = @truncate(
                     (@abs(self.prediction[i] -% val) +% kPredictionRound) >> kPredExtraBits,
                 );
-                // Для предсказания следующей строки.
+                // For the prediction of the next row.
                 self.pred_errors[i][cur_row + x] = err;
-                // Прибавить ошибку этого пикселя к ошибке NE-пикселя: эффект —
-                // добавление ошибки этого пикселя к пикселям E и EE.
+                // Add this pixel's error to the NE pixel's error: the effect is
+                // adding this pixel's error to the E and EE pixels.
                 self.pred_errors[i][prev_row + x + 1] +%= err;
             }
         }
     };
 };
 
-/// Порт `PredictorMode`: пресеты параметров взвешенного предиктора.
+/// Port of `PredictorMode`: presets of the weighted predictor parameters.
 pub fn predictorMode(i: usize, header: *weighted.Header) void {
     header.all_default = false;
     switch (i) {
@@ -365,7 +365,7 @@ pub fn predictorMode(i: usize, header: *weighted.Header) void {
     }
 }
 
-/// Порт `PredictorHasWeighted`.
+/// Port of `PredictorHasWeighted`.
 pub fn predictorHasWeighted(predictor: Predictor) bool {
     return switch (predictor) {
         .zero, .left, .top, .average0, .select, .gradient => false,
@@ -378,20 +378,20 @@ pub fn predictorHasWeighted(predictor: Predictor) bool {
 }
 
 // ===========================================================================
-// Плоское дерево
+// Flat tree
 // ===========================================================================
 
-/// Порт `FlatDecisionNode`: хранит узел и его два дочерних узла одновременно
-/// (два уровня дерева за одну проверку), что заметно сокращает число ветвей.
+/// Port of `FlatDecisionNode`: stores a node and its two child nodes at once
+/// (two tree levels per check), which significantly reduces the number of branches.
 pub const FlatDecisionNode = struct {
-    /// Свойство + splitval верхнего узла.
-    property0: i32 = -1, // -1 для листа
+    /// Property + splitval of the upper node.
+    property0: i32 = -1, // -1 for a leaf
     predictor: Predictor = .zero,
     splitval0: PropertyVal = 0,
-    /// Свойство+splitval двух дочерних узлов (для листа: multiplier).
+    /// Property+splitval of the two child nodes (for a leaf: multiplier).
     splitvals: [2]PropertyVal = .{ 0, 0 },
     multiplier: u32 = 1,
-    /// childID — индекс потомка; для листа — id контекста.
+    /// childID is the index of the child; for a leaf — the context id.
     childID: u32 = 0,
     properties: [2]i16 = .{ 0, 0 },
     predictor_offset: i32 = 0,
@@ -399,7 +399,7 @@ pub const FlatDecisionNode = struct {
 
 pub const FlatTree = std.ArrayList(FlatDecisionNode);
 
-/// Порт `MATreeLookup`.
+/// Port of `MATreeLookup`.
 pub const MATreeLookup = struct {
     nodes: []const FlatDecisionNode,
 
@@ -414,15 +414,15 @@ pub const MATreeLookup = struct {
         multiplier: u32,
     };
 
-    /// Порт `Lookup` с развёрткой TRAVERSE_THE_TREE: за итерацию
-    /// обрабатываются два уровня дерева.
+    /// Port of `Lookup` with TRAVERSE_THE_TREE unrolling: two tree levels
+    /// are processed per iteration.
     pub fn lookup(
         self: *const MATreeLookup,
         properties: Properties,
     ) LookupResult {
         var pos: u32 = 0;
         while (true) {
-            // Первый узел.
+            // First node.
             {
                 const node = self.nodes[pos];
                 if (node.property0 < 0) {
@@ -445,7 +445,7 @@ pub const MATreeLookup = struct {
                 );
                 pos = node.childID + (if (p0) off1 else off0);
             }
-            // Второй узел.
+            // Second node.
             {
                 const node = self.nodes[pos];
                 if (node.property0 < 0) {
@@ -473,15 +473,16 @@ pub const MATreeLookup = struct {
 };
 
 // ===========================================================================
-// Свойства
+// Properties
 // ===========================================================================
 
-/// Порт `ClampedGradient`: клэмп градиента к min/max(n, w) (l учитывается
-/// неявно). Промежуточная арифметика — uint32 с заворачиванием, как в C++.
+/// Port of `ClampedGradient`: clamps the gradient to min/max(n, w) (l is
+/// taken into account implicitly). Intermediate arithmetic is uint32 with
+/// wrapping, as in C++.
 pub inline fn clampedGradient(n: i32, w: i32, l: i32) i32 {
     const m = @min(n, w);
     const M = @max(n, w);
-    // grad = n + w - l (с заворачиванием; результат в [m, M] не переполняется).
+    // grad = n + w - l (with wrapping; the result in [m, M] does not overflow).
     const grad: i32 = @bitCast(
         @as(u32, @bitCast(n)) +% @as(u32, @bitCast(w)) -% @as(u32, @bitCast(l)),
     );
@@ -489,7 +490,7 @@ pub inline fn clampedGradient(n: i32, w: i32, l: i32) i32 {
     return if (l > M) m else grad_clamp_M;
 }
 
-/// Порт `Select`.
+/// Port of `Select`.
 pub inline fn select(
     a: pixel_type_w,
     b: pixel_type_w,
@@ -501,8 +502,8 @@ pub inline fn select(
     return if (pa < pb) a else b;
 }
 
-/// Порт `PrecomputeReferences`: заполняет свойства из предыдущих каналов
-/// (|v|, v, |v-pred|, v-pred для каждого подходящего канала).
+/// Port of `PrecomputeReferences`: fills the properties from previous channels
+/// (|v|, v, |v-pred|, v-pred for each suitable channel).
 pub fn precomputeReferences(
     ch: *const Channel,
     y: usize,
@@ -545,7 +546,7 @@ pub fn precomputeReferences(
     }
 }
 
-/// Порт `PredictionResult`.
+/// Port of `PredictionResult`.
 pub const PredictionResult = struct {
     context: i32 = 0,
     guess: pixel_type_w = 0,
@@ -553,7 +554,7 @@ pub const PredictionResult = struct {
     multiplier: i32 = 1,
 };
 
-/// Порт `InitPropsRow`.
+/// Port of `InitPropsRow`.
 pub fn initPropsRow(
     p: Properties,
     static_props: *const [kNumStaticProperties]pixel_type,
@@ -563,7 +564,7 @@ pub fn initPropsRow(
         p[i] = static_props[i];
     }
     p[2] = y;
-    p[9] = 0; // локальный градиент
+    p[9] = 0; // local gradient
 }
 
 // ===========================================================================
@@ -577,7 +578,7 @@ pub const detail = struct {
     pub const kAllPredictions: u32 = 8;
     pub const kNoEdgeCases: u32 = 16;
 
-    /// Порт `PredictOne`.
+    /// Port of `PredictOne`.
     pub inline fn predictOne(
         p: Predictor,
         left: pixel_type_w,
@@ -621,8 +622,8 @@ pub const detail = struct {
         }
     }
 
-    /// Порт `detail::Predict<mode>`.
-    /// Вместо указателя `pp` в строку передаются плоскость и координаты.
+    /// Port of `detail::Predict<mode>`.
+    /// Instead of the `pp` pointer, a plane and coordinates are passed in.
     pub fn predict(
         comptime mode: u32,
         p: ?Properties,
@@ -639,10 +640,10 @@ pub const detail = struct {
         const compute_properties = (mode & kUseTree) != 0 or
             (mode & kForceComputeProperties) != 0;
         const nec = (mode & kNoEdgeCases) != 0;
-        var offset: usize = 3; // 2 статических свойства + y
+        var offset: usize = 3; // 2 static properties + y
 
         const cur = plane.row(y);
-        // Соседние строки: при nec контракт гарантирует y > 1, x > 1.
+        // Neighboring rows: with nec the contract guarantees y > 1, x > 1.
         const prev: []const pixel_type = if (!nec and y == 0) cur else plane.row(y -| 1);
         const prev2: []const pixel_type = if (!nec and y < 2) prev else plane.row(y -| 2);
 
@@ -667,10 +668,10 @@ pub const detail = struct {
             topright;
 
         if (compute_properties) {
-            // Расположение
+            // Location
             p.?[offset] = @intCast(x);
             offset += 1;
-            // Соседи (C++ кладёт pixel_type_w в pixel_type — усечение)
+            // Neighbors (C++ stores pixel_type_w into pixel_type — truncation)
             p.?[offset] = @truncate(if (top > 0) top else -top);
             offset += 1;
             p.?[offset] = @truncate(if (left > 0) left else -left);
@@ -679,13 +680,13 @@ pub const detail = struct {
             offset += 1;
             p.?[offset] = @truncate(left);
             offset += 1;
-            // Локальный градиент (использует старое значение p[9]).
+            // Local gradient (uses the old value of p[9]).
             p.?[offset] = @truncate(left -% p.?[offset + 1]);
             offset += 1;
-            // Локальный градиент
+            // Local gradient
             p.?[offset] = @truncate(left +% top -% topleft);
             offset += 1;
-            // Свойства контекста FFV1
+            // FFV1 context properties
             p.?[offset] = @truncate(left -% topleft);
             offset += 1;
             p.?[offset] = @truncate(topleft -% top);
@@ -716,7 +717,7 @@ pub const detail = struct {
         }
         if (!nec and compute_properties) {
             offset += 1; // weighted::kNumProperties
-            // Дополнительные свойства из ссылочных каналов.
+            // Extra properties from reference channels.
             const refs = references.?;
             if (refs.w > 0) {
                 const rp = refs.plane.row(x);
@@ -768,7 +769,7 @@ pub const detail = struct {
 };
 
 // ===========================================================================
-// Обёртки (интерфейсPredict* из context_predict.h)
+// Wrappers (Predict* interface from context_predict.h)
 // ===========================================================================
 
 pub fn predictNoTreeNoWP(
@@ -840,7 +841,7 @@ pub fn predictTreeNoWP(
     );
 }
 
-/// Только для y > 1, x > 1, x < w-2 и пустых references.
+/// Only for y > 1, x > 1, x < w-2 and empty references.
 pub fn predictTreeNoWPNEC(
     p: Properties,
     w: usize,
@@ -1016,9 +1017,9 @@ pub fn predictAllNoWP(
 // FilterTree (encoding.cc)
 // ===========================================================================
 
-/// Порт `FilterTree` (lib/jxl/modular/encoding/encoding.cc): обрезка ветвей
-/// по статическим свойствам (channel/group), схлопывание по два уровня,
-/// дублирование листьев-плейсхолдеров. Результат — FlatTree для MATreeLookup.
+/// Port of `FilterTree` (lib/jxl/modular/encoding/encoding.cc): prunes branches
+/// by static properties (channel/group), collapses two levels at a time,
+/// duplicates leaf placeholders. The result is a FlatTree for MATreeLookup.
 pub fn filterTree(
     gpa: std.mem.Allocator,
     global_tree: []const @import("ma.zig").PropertyDecisionNode,
@@ -1059,7 +1060,7 @@ pub fn filterTree(
     while (head < nodes.items.len) {
         var cur = nodes.items[head];
         head += 1;
-        // Пропускаем узлы, решаемые прямо сейчас, переходя к детям.
+        // Skip nodes that can be resolved right now, descending to the children.
         while (global_tree[cur].property < kNumStaticProperties and
             global_tree[cur].property != -1)
         {
@@ -1090,7 +1091,7 @@ pub fn filterTree(
 
         for (0..2) |i| {
             var cur_child = if (i == 0) global_tree[cur].lchild else global_tree[cur].rchild;
-            // Пропускаем узлы, решаемые по статическим свойствам.
+            // Skip nodes resolvable by static properties.
             while (global_tree[cur_child].property < kNumStaticProperties and
                 global_tree[cur_child].property != -1)
             {
@@ -1100,7 +1101,7 @@ pub fn filterTree(
                     cur_child = global_tree[cur_child].rchild;
                 }
             }
-            // Лист: добавляем плейсхолдер и две копии листа.
+            // Leaf: add the placeholder and two copies of the leaf.
             if (global_tree[cur_child].property == -1) {
                 flat.properties[i] = 0;
                 flat.splitvals[i] = 0;
@@ -1132,29 +1133,29 @@ pub fn filterTree(
 }
 
 // ---------------------------------------------------------------------------
-// Тесты
+// Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
-test "clampedGradient: клэмп к диапазону" {
-    // Обычный градиент.
+test "clampedGradient: clamping to the range" {
+    // Regular gradient.
     try testing.expectEqual(@as(i32, 10), clampedGradient(10, 10, 10));
-    // l меньше min: результат M.
+    // l less than min: result M.
     try testing.expectEqual(@as(i32, 20), clampedGradient(10, 20, 0));
-    // l больше max: результат m.
+    // l greater than max: result m.
     try testing.expectEqual(@as(i32, 10), clampedGradient(10, 20, 100));
-    // Градиент внутри диапазона — без изменений.
+    // Gradient inside the range — unchanged.
     try testing.expectEqual(@as(i32, 25), clampedGradient(20, 30, 25));
 }
 
-test "select: выбор более близкого" {
-    // p = a + b - c; |p - a| < |p - b| -> a, иначе b (при равенстве — b).
+test "select: choosing the closer value" {
+    // p = a + b - c; |p - a| < |p - b| -> a, otherwise b (on ties — b).
     try testing.expectEqual(@as(pixel_type_w, 20), select(10, 20, 15));
     try testing.expectEqual(@as(pixel_type_w, 10), select(10, 20, 16));
 }
 
-test "predictOne: все базовые предикторы" {
+test "predictOne: all basic predictors" {
     const left: pixel_type_w = 30;
     const top: pixel_type_w = 20;
     const toptop: pixel_type_w = 22;
@@ -1176,15 +1177,15 @@ test "predictOne: все базовые предикторы" {
     try testing.expectEqual(avg4, detail.predictOne(.average4, left, top, toptop, topleft, topright, leftleft, toprightright, 0));
     // Select: p = 30+20-26 = 24; |24-30| = 6 > |24-20| = 4 -> top (20).
     try testing.expectEqual(@as(pixel_type_w, 20), detail.predictOne(.select, left, top, toptop, topleft, topright, leftleft, toprightright, 0));
-    // Gradient: n=top=20, w=left=30, l=topleft=26 -> grad=24, в [20,30] -> 24.
+    // Gradient: n=top=20, w=left=30, l=topleft=26 -> grad=24, in [20,30] -> 24.
     try testing.expectEqual(@as(pixel_type_w, 24), detail.predictOne(.gradient, left, top, toptop, topleft, topright, leftleft, toprightright, 0));
     // Weighted -> wp_pred.
     try testing.expectEqual(@as(pixel_type_w, 99), detail.predictOne(.weighted, left, top, toptop, topleft, topright, leftleft, toprightright, 99));
 }
 
-test "weighted.Header: round trip битстрима" {
+test "weighted.Header: bitstream round trip" {
     const gpa = testing.allocator;
-    // Дефолтный заголовок: 1 бит.
+    // Default header: 1 bit.
     {
         var w = BitWriter.init(gpa);
         defer w.deinit();
@@ -1199,7 +1200,7 @@ test "weighted.Header: round trip битстрима" {
         try testing.expectEqual(@as(pixel_type, 16), h2.p1C);
         try testing.expectEqual(@as(u32, 0xd), h2.w[0]);
     }
-    // Ненулевой заголовок (пресет 1).
+    // Non-default header (preset 1).
     {
         var w = BitWriter.init(gpa);
         defer w.deinit();
@@ -1218,29 +1219,29 @@ test "weighted.Header: round trip битстрима" {
     }
 }
 
-test "weighted.State: детерминированное предсказание и ошибки" {
+test "weighted.State: deterministic prediction and errors" {
     const gpa = testing.allocator;
     const header = weighted.Header{};
     var st = try weighted.State.create(gpa, &header, 8, 4);
     defer st.deinit(gpa);
 
-    // Первый пиксель: все соседи 0.
+    // First pixel: all neighbors 0.
     var props: [options.kNumNonrefProperties]PropertyVal = .{0} ** options.kNumNonrefProperties;
     const p0 = st.predict(true, 0, 0, 8, 0, 0, 0, 0, 0, &props, 15);
     try testing.expectEqual(@as(pixel_type_w, 0), p0);
     st.updateErrors(5, 0, 0, 8);
-    // После обновления ошибок предсказание меняется.
+    // After updating the errors the prediction changes.
     const p1 = st.predict(false, 1, 0, 8, 0, 5, 0, 0, 0, null, 0);
     try testing.expect(p1 != 0);
 }
 
-test "MATreeLookup: обход плоского дерева" {
-    // Реальная структура плоского дерева: childID указывает на первый из
-    // четырёх слотов потомков (два уровня). Для дерева с одним расщеплением:
-    // узел 0 — внутренний; потомки-листья дублируются (плейсхолдеры
+test "MATreeLookup: flat tree traversal" {
+    // Real flat tree structure: childID points to the first of the four
+    // child slots (two levels). For a tree with a single split:
+    // node 0 is internal; leaf children are duplicated (placeholders
     // properties=0, splitvals=0).
-    // Слева (p0 > splitval0): слоты 1/2 — лист A; справа (p0 <= splitval0):
-    // слоты 3/4 — лист B.
+    // Left (p0 > splitval0): slots 1/2 — leaf A; right (p0 <= splitval0):
+    // slots 3/4 — leaf B.
     const leafA = FlatDecisionNode{ .property0 = -1, .childID = 7, .predictor = .left, .predictor_offset = -3, .multiplier = 4 };
     const leafB = FlatDecisionNode{ .property0 = -1, .childID = 3, .predictor = .gradient, .predictor_offset = 5, .multiplier = 2 };
     const nodes = [_]FlatDecisionNode{
@@ -1252,14 +1253,14 @@ test "MATreeLookup: обход плоского дерева" {
     };
     const tl = MATreeLookup.init(&nodes);
     var props: [kNumNonrefProperties]PropertyVal = .{0} ** kNumNonrefProperties;
-    // p[0] = 5 <= 10 -> правая ветка (слоты 3/4), плейсхолдер p[0] <= 0 -> 0 -> слот 3.
+    // p[0] = 5 <= 10 -> right branch (slots 3/4), placeholder p[0] <= 0 -> 0 -> slot 3.
     props[0] = 5;
     var r = tl.lookup(&props);
     try testing.expectEqual(@as(u32, 3), r.context);
     try testing.expectEqual(Predictor.gradient, r.predictor);
     try testing.expectEqual(@as(i32, 5), r.offset);
     try testing.expectEqual(@as(u32, 2), r.multiplier);
-    // p[0] = 50 > 10 -> левая ветка (слоты 1/2), плейсхолдер p[0] <= 0 -> 0 -> слот 1.
+    // p[0] = 50 > 10 -> left branch (slots 1/2), placeholder p[0] <= 0 -> 0 -> slot 1.
     props[0] = 50;
     r = tl.lookup(&props);
     try testing.expectEqual(@as(u32, 7), r.context);
@@ -1268,12 +1269,12 @@ test "MATreeLookup: обход плоского дерева" {
     try testing.expectEqual(@as(u32, 4), r.multiplier);
 }
 
-test "precomputeReferences: свойства предыдущего канала" {
+test "precomputeReferences: previous-channel properties" {
     const gpa = testing.allocator;
     var img = Image.create(gpa);
     defer img.deinit();
-    _ = try img.addChannel(4, 2); // канал 0
-    _ = try img.addChannel(4, 2); // канал 1
+    _ = try img.addChannel(4, 2); // channel 0
+    _ = try img.addChannel(4, 2); // channel 1
     img.channels.items[0].row(0)[0] = 10;
     img.channels.items[0].row(0)[1] = 20;
     img.channels.items[0].row(0)[2] = 30;
@@ -1285,7 +1286,7 @@ test "precomputeReferences: свойства предыдущего канала
 
     const ch = &img.channels.items[1];
     precomputeReferences(ch, 0, &img, 1, &references);
-    // Для x=0: v=10, vleft=0, vtop=vleft=0, vtopleft=0, pred = clampedGradient(0,0,0)=0.
+    // For x=0: v=10, vleft=0, vtop=vleft=0, vtopleft=0, pred = clampedGradient(0,0,0)=0.
     const base0 = references.plane.row(0);
     try testing.expectEqual(@as(pixel_type, 10), base0[0]); // |v|
     try testing.expectEqual(@as(pixel_type, 10), base0[1]); // v

@@ -33,6 +33,14 @@ pub fn build(b: *std.Build) void {
     });
     const headers_mod = headers_dep.module("jxl-headers");
 
+    // jxl-patches: reference patches (depends on jxl-bits + jxl-entropy +
+    // jxl-modular + jxl-headers).
+    const patches_dep = b.dependency("patches", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const patches_mod = patches_dep.module("jxl-patches");
+
     // brotli-zig: full native Zig Brotli (RFC 7932) implementation, used for
     // the `jbrd` payload (real Brotli compression/decompression, replacing
     // the previous stored-meta-block-only stub).
@@ -54,6 +62,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("entropy", entropy_mod);
     lib_mod.addImport("modular", modular_mod);
     lib_mod.addImport("headers", headers_mod);
+    lib_mod.addImport("patches", patches_mod);
     lib_mod.addImport("brotli", brotli_mod);
     lib_mod.addImport("bitio", bitio_mod);
 

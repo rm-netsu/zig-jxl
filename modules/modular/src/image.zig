@@ -1,13 +1,13 @@
-//! Минимальный порт `lib/jxl/modular/modular_image.h`: Plane, Channel, Image.
-//! Упрощение: строки плоскости хранятся плотно (stride == xsize), без
-//! выравнивания и memory manager libjxl.
+//! Minimal port of `lib/jxl/modular/modular_image.h`: Plane, Channel, Image.
+//! Simplification: plane rows are stored densely (stride == xsize), without
+//! libjxl's alignment and memory manager.
 
 const std = @import("std");
 const common = @import("common.zig");
 
 pub const pixel_type = common.pixel_type;
 
-/// Порт `jxl::Plane<pixel_type>` (упрощённый).
+/// Port of `jxl::Plane<pixel_type>` (simplified).
 pub fn Plane(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -38,7 +38,7 @@ pub fn Plane(comptime T: type) type {
     };
 }
 
-/// Порт `jxl::Channel`.
+/// Port of `jxl::Channel`.
 pub const Channel = struct {
     plane: Plane(pixel_type) = undefined,
     w: usize = 0,
@@ -83,7 +83,7 @@ pub const Channel = struct {
     }
 };
 
-/// Порт `jxl::Image` (modular).
+/// Port of `jxl::Image` (modular).
 pub const Image = struct {
     channels: std.ArrayList(Channel) = .empty,
     nb_meta_channels: usize = 0,
@@ -104,12 +104,12 @@ pub const Image = struct {
     }
 };
 
-/// Порт `ZeroFillImage`.
+/// Port of `ZeroFillImage`.
 pub fn zeroFillImage(plane: anytype) void {
     @memset(plane.data, 0);
 }
 
-test "Channel: доступ к строкам" {
+test "Channel: row access" {
     const gpa = std.testing.allocator;
     var ch = try Channel.create(gpa, 8, 4, 0, 0);
     defer ch.deinit();

@@ -1,51 +1,51 @@
 # jxl-bits
 
-Битовый уровень кодека JPEG XL: побитовый I/O, полевые кодеры (field
-coders) и мелкие числовые утилиты. Побитово точный порт libjxl
-(`dec_bit_reader.h` / `enc_bit_writer.h` / `fields.h` / `quant_weights.h`).
+The bit level of the JPEG XL codec: bit-level I/O, field coders, and small
+numeric utilities. A bit-exact port of libjxl (`dec_bit_reader.h` /
+`enc_bit_writer.h` / `fields.h` / `quant_weights.h`).
 
-Самый нижний пакет стека `zig-jxl`: **не зависит ни от чего, кроме `bitio`
-и стандартной библиотеки**. Все вышележащие пакеты (`jxl-entropy`,
-`jxl-modular`, `jxl`) импортируют его как модуль `bits`.
+The lowest package of the `zig-jxl` stack: **depends on nothing but `bitio`
+and the standard library**. All packages above it (`jxl-entropy`,
+`jxl-modular`, `jxl`) import it as the `bits` module.
 
-## Состав (`src/`)
+## Contents (`src/`)
 
-| Файл | Содержимое |
+| File | Contents |
 | --- | --- |
-| `bit_io.zig` | `BitReader` / `BitWriter` — адаптер над `bitio` с семантикой libjxl: тихое zero-padded перечитывание за концом потока (обнаруживается `close()` / `allReadsWithinBounds()`), `skipBits` секций, растущий zero-padded буфер записи. LSB-first, little-endian — как в спецификации JPEG XL |
+| `bit_io.zig` | `BitReader` / `BitWriter` — an adapter over `bitio` with libjxl semantics: silent zero-padded re-reads past the end of the stream (detected by `close()` / `allReadsWithinBounds()`), `skipBits` sections, a growing zero-padded write buffer. LSB-first, little-endian — as in the JPEG XL specification |
 | `bits.zig` | `floorLog2Nonzero`, `ceilLog2Nonzero`, `divCeil`, `roundUpTo`, ... |
-| `fields.zig` | Полевые кодеры заголовков: `U32Coder` (+`val`/`bitsOffset`/`bitsDistr`), `Bundle`, `SizeWriter`, `LZ77Params`, `storeVarLenUint8/16`, `decodeVarLenUint8/16` |
-| `hybrid_uint.zig` | `HybridUintConfig` (порт `HybridUintConfig` из `dec_ans.h`): чистая математика token/nbits/bits, константы `kHybridUint420Config` и др. Перенесён сюда из энтропийного слоя — он нужен и полевым кодерам |
-| `common.zig` | Общие константы/хелперы (`pixel_type` и пр.) |
-| `fast_math.zig` | Быстрые приближения exp/log/pow для энкодера |
-| `float_convert.zig` | Конвертация float↔int сэмплов (float-пиксельный путь) |
-| `dither.zig` | Дизеринг при декодировании |
-| `nlee.zig` | Noise layering / EPF-хелперы |
+| `fields.zig` | Header field coders: `U32Coder` (+`val`/`bitsOffset`/`bitsDistr`), `Bundle`, `SizeWriter`, `LZ77Params`, `storeVarLenUint8/16`, `decodeVarLenUint8/16` |
+| `hybrid_uint.zig` | `HybridUintConfig` (port of `HybridUintConfig` from `dec_ans.h`): pure token/nbits/bits math, constants `kHybridUint420Config` etc. Moved here from the entropy layer — the field coders need it too |
+| `common.zig` | Shared constants/helpers (`pixel_type` etc.) |
+| `fast_math.zig` | Fast exp/log/pow approximations for the encoder |
+| `float_convert.zig` | float↔int sample conversion (the float-pixel path) |
+| `dither.zig` | Dithering at decode time |
+| `nlee.zig` | Noise layering / EPF helpers |
 
-## Зависимости
+## Dependencies
 
 ```
-bitio (path ../../../zig-bitio)   — аккумуляторная механика FastBitReader/FastBitWriter
+bitio (path ../../../zig-bitio)   — FastBitReader/FastBitWriter accumulator mechanics
 std
 ```
 
-Восходящие импорты запрещены: пакет не знает о существовании энтропийного,
-modular- и codec-слоёв (это проверяет компилятор: `@import` через границу
-пакета не компилируется).
+Upward imports are forbidden: the package knows nothing about the entropy,
+modular, and codec layers (the compiler enforces this: `@import` across a
+package boundary does not compile).
 
-## Сборка и тесты
+## Build and tests
 
 ```sh
-zig build test        # 26 тестов
-zig build             # статическая библиотека jxl-bits
+zig build test        # 26 tests
+zig build             # static library jxl-bits
 ```
 
-## Использование как зависимости
+## Usage as a dependency
 
 ```zig
 // build.zig.zon
 .dependencies = .{
-    .bits = .{ .path = "../bits" },   // или .url/.hash для опубликованной версии
+    .bits = .{ .path = "../bits" },   // or .url/.hash for a published version
 },
 ```
 
@@ -62,9 +62,9 @@ var br = bits.bit_io.BitReader.init(slice);
 const v = bits.fields.U32Coder.read(bits.fields.U32Enc.init(...), &br);
 ```
 
-## Соответствие libjxl
+## libjxl correspondence
 
-| Здесь | libjxl |
+| Here | libjxl |
 | --- | --- |
 | `bit_io.BitReader` | `jxl::BitReader` (`dec_bit_reader.h`) |
 | `bit_io.BitWriter` | `jxl::BitWriter` (`enc_bit_writer.h`) |

@@ -1,36 +1,36 @@
-//! Порт `lib/jxl/pack_signed.h` и мелких общих утилит libjxl.
+//! Port of `lib/jxl/pack_signed.h` and small libjxl utility helpers.
 //!
-//! pixel_type  = int32_t (значения каналов/свойств)
-//! pixel_type_w = int64_t (широкая арифметика предикторов)
+//! pixel_type  = int32_t (channel/property values)
+//! pixel_type_w = int64_t (wide predictor arithmetic)
 
 const std = @import("std");
 
 pub const pixel_type = i32;
 pub const pixel_type_w = i64;
 
-/// Порт `PackSigned` (pack_signed.h).
-/// Неотрицательное X -> 2*X, отрицательное -X -> 2*X-1 (с заворачиванием).
+/// Port of `PackSigned` (pack_signed.h).
+/// Non-negative X -> 2*X, negative -X -> 2*X-1 (with wrapping).
 pub inline fn packSigned(value: pixel_type) u32 {
     const u: u32 = @bitCast(value);
-    // (~value) как u32, затем ЛОГИЧЕСКИЙ сдвиг вправо на 31 (как в C++).
+    // (~value) as u32, then a LOGICAL right shift by 31 (as in C++).
     const nv: u32 = @bitCast(~value);
     const sign: u32 = (nv >> 31) -% 1;
-    // u << 1 с заворачиванием (в C++ разрешено unsigned-переполнение).
+    // u << 1 with wrapping (C++ allows unsigned overflow).
     return (u *% 2) ^ sign;
 }
 
-/// Порт `UnpackSigned` (pack_signed.h). Обратен к packSigned.
+/// Port of `UnpackSigned` (pack_signed.h). Inverse of packSigned.
 pub inline fn unpackSigned(value: u32) pixel_type {
     const t: u32 = (value >> 1) ^ ((~value & 1) -% 1);
     return @bitCast(t);
 }
 
-/// Порт `jxl::Clamp1` (base/common.h): min(max(x, lo), hi).
+/// Port of `jxl::Clamp1` (base/common.h): min(max(x, lo), hi).
 pub inline fn clamp1(x: anytype, lo: @TypeOf(x), hi: @TypeOf(x)) @TypeOf(x) {
     return @min(@max(x, lo), hi);
 }
 
-/// DivCeil из base/common.h: (a + b - 1) / b.
+/// DivCeil from base/common.h: (a + b - 1) / b.
 pub inline fn divCeil(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
     return (a + b - 1) / b;
 }
@@ -41,7 +41,7 @@ test "packSigned/unpackSigned round trip" {
         const packed_val = packSigned(v);
         try std.testing.expectEqual(v, unpackSigned(packed_val));
     }
-    // Известные значения: 0 -> 0, 1 -> 2, -1 -> 1, -2 -> 3.
+    // Known values: 0 -> 0, 1 -> 2, -1 -> 1, -2 -> 3.
     try std.testing.expectEqual(@as(u32, 0), packSigned(0));
     try std.testing.expectEqual(@as(u32, 2), packSigned(1));
     try std.testing.expectEqual(@as(u32, 1), packSigned(-1));
