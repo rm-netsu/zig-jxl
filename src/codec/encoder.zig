@@ -111,6 +111,11 @@ pub const EncodeOptions = struct {
     /// travels compressed in the codestream headers like libjxl's
     /// WriteICC). Borrowed; must outlive the `encode` call.
     icc: []const u8 = &.{},
+    /// Override the codestream's ColorEncoding (the non-ICC fields:
+    /// white point, primaries, transfer function, rendering intent —
+    /// built by png.zig from a source PNG's sRGB/cICP/cHRM/gAMA chunks).
+    /// Ignored when `icc` is set. Plain data, safe to keep in options.
+    color_encoding: ?color_mod.ColorEncoding = null,
     /// cparams.resampling (cjxl `--resampling`): 1 (none), 2, 4 or 8. The
     /// input is box-downsampled (libjxl DownsampleColorChannels) and the
     /// frame header declares the matching upsampling; the decoder
@@ -452,14 +457,25 @@ fn makeFixedTree(
     return tree;
 }
 
-fn toAnsTokens(allocator: Allocator, src: []const Token) !std.ArrayList(ANSToken) {
-    var out: std.ArrayList(ANSToken) = .empty;
-    errdefer out.deinit(allocator);
-    try out.ensureTotalCapacity(allocator, src.len);
-    for (src) |t| {
-        out.appendAssumeCapacity(.{ .is_lz77_length = t.is_lz77_length, .context = t.context, .value = t.value });
-    }
-    return out;
+// The MA-encoder Token and the entropy-library Token are the same
+// three-field struct; assert the layouts so the in-place view below can
+// never drift.
+comptime {
+    std.debug.assert(@sizeOf(Token) == @sizeOf(ANSToken));
+    std.debug.assert(@alignOf(Token) == @alignOf(ANSToken));
+    std.debug.assert(@offsetOf(Token, "is_lz77_length") == @offsetOf(ANSToken, "is_lz77_length"));
+    std.debug.assert(@offsetOf(Token, "context") == @offsetOf(ANSToken, "context"));
+    std.debug.assert(@offsetOf(Token, "value") == @offsetOf(ANSToken, "value"));
+}
+
+/// Views a per-stream `Token` list as the entropy-library token type
+/// without copying — the token stream for a large image is the single
+/// biggest live allocation of the encode (one ~12-byte token per
+/// residual; a 100MP RGB photo carries ~300M of them), and the previous
+/// token-by-token conversion held a full duplicate in RAM while also
+/// memcpying it (both pure waste: the bitstream is identical).
+fn ansTokenView(list: *std.ArrayList(Token)) *std.ArrayList(ANSToken) {
+    return @alignCast(@ptrCast(list));
 }
 
 /// One non-global modular stream: the stream image (channel rect copies)
@@ -615,6 +631,10 @@ const FrameEncoder = struct {
             // codestream-level ICC stream.
             m.color_encoding = color_mod.ColorEncoding.wantIcc(self.inGray());
             try m.icc.appendSlice(self.allocator, self.opts.icc);
+        } else if (self.opts.color_encoding) |*ce| {
+            // Lossless color-metadata fidelity (PNG sRGB/cICP/cHRM/gAMA
+            // declarations): carry the fields verbatim.
+            m.color_encoding = ce.*;
         } else {
             m.color_encoding = if (self.inGray())
                 color_mod.ColorEncoding.graySrgb()
@@ -1937,8 +1957,7 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
 
     // Tree histograms + tree tokens (6 contexts). The histogram parameters
     // follow the speed tier (libjxl HistogramParams::ForModular).
-    var tree_tokens_ans = try toAnsTokens(allocator, fe.tree_tokens.items);
-    defer tree_tokens_ans.deinit(allocator);
+    const tree_tokens_ans = ansTokenView(&fe.tree_tokens).*; // aliased, not copied
     var tree_token_streams = [_]std.ArrayList(ANSToken){tree_tokens_ans};
     var tree_code = enc_ans.EntropyEncodingData.init(allocator);
     defer tree_code.deinit();
@@ -1946,14 +1965,13 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
     _ = try stream.buildHistograms(allocator, &histo_params, ma.kNumTreeContexts, tree_token_streams[0..], &tree_code, main_section);
     _ = try stream.writeTokens(allocator, tree_tokens_ans.items, &tree_code, 0, main_section);
 
-    // Stream histograms over all streams' tokens.
-    var all_tokens: std.ArrayList(std.ArrayList(ANSToken)) = .empty;
-    defer all_tokens.deinit(allocator);
-    for (fe.tokens.items) |*list| {
-        const conv = try toAnsTokens(allocator, list.items);
-        try all_tokens.append(allocator, conv);
+    // Stream histograms over all streams' tokens (in-place views; the
+    // FrameEncoder owns and frees the lists).
+    var all_tokens = try allocator.alloc(std.ArrayList(ANSToken), fe.tokens.items.len);
+    defer allocator.free(all_tokens);
+    for (fe.tokens.items, 0..) |*list, i| {
+        all_tokens[i] = ansTokenView(list).*;
     }
-    defer for (all_tokens.items) |*l| l.deinit(allocator);
 
     var stream_code = enc_ans.EntropyEncodingData.init(allocator);
     defer stream_code.deinit();
@@ -1963,7 +1981,7 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
     // EncodeGlobalInfo).
     var stream_histo_params = histo_params;
     stream_histo_params.image_widths = fe.image_widths.items;
-    _ = try stream.buildHistograms(allocator, &stream_histo_params, (fe.tree.items.len + 1) / 2, all_tokens.items, &stream_code, main_section);
+    _ = try stream.buildHistograms(allocator, &stream_histo_params, (fe.tree.items.len + 1) / 2, all_tokens, &stream_code, main_section);
 
     // Global stream: GroupHeader (with the frame transform list) + tokens.
     {
@@ -1976,7 +1994,7 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
         }
         try gh.write(main_section);
         const sid = stream.ModularStreamId.global().id(&fe.fd);
-        _ = try stream.writeTokens(allocator, all_tokens.items[sid].items, &stream_code, 0, main_section);
+        _ = try stream.writeTokens(allocator, all_tokens[sid].items, &stream_code, 0, main_section);
     }
 
     if (!is_small) {
@@ -1992,7 +2010,7 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
                 try gh.transforms.append(allocator, t.*);
             }
             try gh.write(sec);
-            _ = try stream.writeTokens(allocator, all_tokens.items[gs.stream_id].items, &stream_code, 0, sec);
+            _ = try stream.writeTokens(allocator, all_tokens[gs.stream_id].items, &stream_code, 0, sec);
         }
     }
 

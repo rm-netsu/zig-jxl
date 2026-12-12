@@ -108,6 +108,11 @@ src/
              stored meta-blocks kept as the quality-0 fallback), transcode
   pnm.zig    PNM/PAM image I/O (P5/P6 8/16-bit, P7 for alpha) and PFM
              float I/O (PF/Pf 32-bit IEEE-754, either endianness)
+  png.zig    PNG image I/O over the zig-png dependency: streaming decode
+             into the pixel buffer (1..16-bit gray/RGB ± alpha, palettes,
+             tRNS, Adam7; iCCP/cICP/sRGB/cHRM/gAMA color metadata) and
+             streaming encode out of it (adaptive filtering; sRGB/iCCP/
+             cICP/cHRM+gAMA tagging from the codestream)
   main.zig   `jxltool` CLI front-end
 ```
 
@@ -116,20 +121,22 @@ src/
 ```
 zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
                      # jxl-modular, jxl-headers, jxl-patches — each with
-                     # its own `zig build test`)
-zig build test       # 193 tests: codec, roundtrips,
+                     # its own `zig build test`; PNG I/O via the zig-png
+                     # dependency, pinned in build.zig.zon)
+zig build test       # 204 tests: codec, roundtrips,
                      # ICC codec, animations, ANS stress, JPEG parse/write,
                      # JPEG transcode (incl. CfL + coeff-order variants,
                      # Lehmer/ order roundtrips), float samples (PFM IO,
                      # fp32/fp16 encode/decode, custom-float conversions),
-                     # patches (integer + fp16)
+                     # patches (integer + fp16), PNG I/O (format matrix,
+                     # metadata passthrough, full png->jxl->png equality)
 zig build -Doptimize=ReleaseSafe
 ```
 
 ## CLI
 
 ```
-jxltool encode <input.pnm> <output.jxl> [--group-size-shift 0..3]
+jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                   [--responsive 0|1] [--progressive|-p] [--colorspace -1..41]
                   [--palette-colors N] [--channel-colors-global-pct F]
                   [--channel-colors-group-pct F] [--icc <file.icc>]
@@ -147,11 +154,14 @@ jxltool encode <input.pnm> <output.jxl> [--group-size-shift 0..3]
                   [--progressive-ac]   # cjxl --progressive_ac (3-pass AC)
                   [--qprogressive-ac]  # cjxl --qprogressive_ac (2-pass AC)
 jxltool encode <input.pfm> <output.jxl> [--float16] [encode options]
-jxltool decode <input.jxl> <output.pnm> [--dump-icc <file.icc>] [--linear]
-                                        # --linear: PFM output (lossy frames
-                                        # decode to linear-sRGB floats)
+jxltool decode <input.jxl> <output.pnm|output.png> [--dump-icc <file.icc>]
+                                        [--linear] # --linear: PFM output
+                                        # (lossy frames decode to linear-
+                                        # sRGB floats); a .png output name
+                                        # streams a PNG tagged with the
+                                        # codestream's color declaration
 jxltool decode-anim <input.jxl> <out_prefix>      # JXL -> per-frame PAMs
-jxltool encode-anim <out.jxl> <f1.pnm> [f2.pnm ...] [--duration-ms N]
+jxltool encode-anim <out.jxl> <f1.pnm|f1.png> [f2.png ...] [--duration-ms N]
                   [--loops N] [--group-size-shift N] [--responsive 0|1]
                   [--progressive|-p] [--effort 1..10] [--group-order 0|1]
                   [--patches -1|0|1]
@@ -164,6 +174,23 @@ jxltool jpeg-untranscode <input.jxl> <output.jpg>   # JXL -> original JPEG
 
 PNM images are read/written as P5 (gray), P6 (RGB), 8 or 16 bits per sample;
 alpha is carried via P7 (PAM) with `TUPLTYPE GRAYSCALE_ALPHA` / `RGB_ALPHA`.
+
+**PNG images** (the zig-png dependency) read as gray/RGB ± alpha at
+1..16 bits — packed-scanline decode keeps 16-bit samples exact, 1/2/4-bit
+gray scales to 8-bit, indexed images expand through PLTE/tRNS,
+truecolor/grayscale tRNS becomes a binary alpha channel and Adam7 rows
+scatter by pass geometry — and write back at 8/16 bits with adaptive
+filtering. **Color metadata rides along in both directions** in PNG
+priority order (cICP > iCCP > sRGB > cHRM/gAMA): iCCP profiles pass
+byte-exactly through the codestream's ICC stream, cICP/sRGB/cHRM/gAMA map
+onto the JXL ColorEncoding enums (and custom white-point/primaries/gamma
+fields for anything non-standard) and back onto sRGB/iCCP/cICP/cHRM+gAMA
+chunks, so a tagged PNG roundtrips with its color declaration intact (the
+`--icc` option still overrides everything; unmappable declarations warn
+and fall back to sRGB). PNG input streams scanline-by-scanline (the
+source file never sits whole in RAM) and `.png` output streams rows into
+the destination — float samples to `.png` are refused with a hint to use
+`.pfm`.
 
 **PFM images (PF/Pf)** carry 32-bit float samples (HDR, values outside
 [0,1] and negative included): they encode as float-sample codestreams
@@ -287,6 +314,26 @@ palette options mirror cjxl's `--modular_palette_colors` /
   group streams and whose group rects must be shift-scaled), 8/16-bit,
   gray/RGB, alpha.
 - 8/16-bit, gray/RGB, optional alpha, multi-group frames up to any size.
+- **PNG I/O (encode + decode)** over the zig-png dependency: `jxltool
+  encode in.png out.jxl` streams the source scanline by scanline (16-bit
+  stays 16-bit; 1/2/4-bit gray, palettes + tRNS and Adam7 interlacing all
+  decode; a `.png` output name streams the decoded image out with adaptive
+  filtering). **Color metadata passes through in both directions** —
+  iCCP profiles byte-exactly through the codestream ICC stream, and
+  cICP/sRGB/gAMA/cHRM onto the JXL ColorEncoding enums (P3/2020 primaries,
+  PQ/HLG/BT.709/linear transfers, exact custom gamma + custom white
+  points/primaries) and back onto the matching PNG chunks — so tagged
+  PNGs roundtrip with their color declaration intact. Cross-validated
+  against PIL as an independent oracle (pixel-exact roundtrips for the
+  full format matrix, chunk-level iCCP/cICP/gAMA/cHRM checks).
+- The lossless-path **resource profile**: PNG input/output stream (neither
+  the source nor the destination file is ever resident whole), the PNM/
+  PFM paths release their file copy right after the pixel decode, the
+  per-stream token arrays are viewed in place during entropy coding (no
+  duplicate of the largest live allocation), and the encoder-side patch
+  search frees every discarded candidate's positions (a per-occurrence
+  leak on text-like images before) — measured on a 12MP corpus: −27%
+  encode peak RSS at identical (byte-exact) output.
 - JPEG stage 1: full `ReadJpeg` (baseline + progressive, restart markers,
   APP/COM/ICC/Exif handling) and `WriteJpeg` bit-exact roundtrips; `jbrd`
   serialization bit-exact against libjxl, wrapped in a real Brotli stream via
@@ -343,6 +390,13 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Known limitations
 
+- PNG specifics: iCCP passthrough covers RGB matrix/TRC ICC v2/v4 profiles
+  (chroma's validation domain — LUT/A2B pipelines cannot ride a PNG `iCCP`
+  chunk and fall back to the sRGB tag with a warning, exactly like
+  zig-png/libjxl writing to PNG); APNG frames are not composed (the
+  animation paths stay PNM/PAM-shaped); float output to `.png` is refused
+  (PNG cannot carry it — use `.pfm`); an explicit `--icc` overrides the
+  source PNG's own color metadata.
 - The encoder's transform heuristics cover the full cjxl effort ladder
   (`--effort 1..10`, see above) including the slower-tier cost-based
   reverts; the remaining gap is the lossy-palette machinery
@@ -448,7 +502,7 @@ palette options mirror cjxl's `--modular_palette_colors` /
 
 ## Testing
 
-`zig build test` runs 222 tests (plus 26 + 22 + 65 in the jxl-bits / jxl-entropy / jxl-modular packages): unit tests per module plus image
+`zig build test` runs 204 tests (plus 26 + 22 + 65 + 24 + 11 in the jxl-bits / jxl-entropy / jxl-modular / jxl-headers / jxl-patches packages): unit tests per module plus image
 roundtrips (solid/gradient/noise × 8/16-bit × gray/RGB/alpha ×
 single/multi-group), float roundtrips (fp32/fp16, HDR-valued, gray/RGB,
 multi-group, responsive), ANS stress roundtrips (random token streams

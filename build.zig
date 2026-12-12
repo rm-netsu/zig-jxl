@@ -53,6 +53,14 @@ pub fn build(b: *std.Build) void {
     const bitio_dep = b.dependency("bitio", .{});
     const bitio_mod = bitio_dep.module("bitio");
 
+    // zig-png: streaming PNG decode/encode (depends on zig-chroma for the
+    // color metadata side).
+    const png_dep = b.dependency("png", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const png_mod = png_dep.module("png");
+
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -65,6 +73,7 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("patches", patches_mod);
     lib_mod.addImport("brotli", brotli_mod);
     lib_mod.addImport("bitio", bitio_mod);
+    lib_mod.addImport("png", png_mod);
 
     const lib = b.addLibrary(.{
         .name = "jxl",
@@ -80,6 +89,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("jxl", lib_mod);
     exe_mod.addImport("brotli", brotli_mod);
     exe_mod.addImport("bitio", bitio_mod);
+    exe_mod.addImport("png", png_mod);
 
     const exe = b.addExecutable(.{
         .name = "jxltool",

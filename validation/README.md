@@ -108,3 +108,16 @@ few reuse a work directory: `python3 validation/gen_test_images.py
 /tmp/xval`, `validation/gen_icc.c` (lcms2) into /tmp/xval, and the
 animation corpus (two PPMs -> `make_apng.py` -> `cjxl -d 0`) — see the
 individual scripts.
+- `xval_png.py`        - PNG round: PIL + chunk-level oracle. Pixel-exact
+                        png->jxl->png roundtrips for the format matrix
+                        (8/16-bit gray/RGB +- alpha, palette, tRNS at both
+                        depths, Adam7) and color-metadata survival (iCCP
+                        byte-exact, cICP, gAMA/cHRM) through the codec.
+                        Requires Pillow; corpus in /tmp/pngval.
+- `gen_bench_png.py`   - generates the 12MP photo-like benchmark corpus
+                        (gradients + noise + 45 repeated text patches) in
+                        /tmp/pngbench as PNG 8-bit and PNM 8/16-bit.
+- `bench_png.py`       - wall-time + peak-RSS benchmark of the lossless
+                        path phases (encode/decode, PNM and PNG input,
+                        PNG output); JXLTOOL_BASE optionally points at a
+                        baseline binary for the before/after comparison.

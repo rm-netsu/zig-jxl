@@ -693,25 +693,34 @@ fn findTextLikePatchesImpl(
             }
         }.f,
     );
-    var unique: usize = 0;
-    for (1..info.items.len) |i| {
-        if (info.items[i].patch.eql(&info.items[unique].patch)) {
-            try info.items[unique].positions.appendSlice(
+    // Run-merge in place with explicit ownership: every discarded group's
+    // `positions` buffer is freed here. (The previous version leaked the
+    // under-populated runs — one ArrayList per occurrence — both when a
+    // small run was overwritten by the next group and when the last run
+    // fell victim to the shrink.)
+    var write: usize = 0; // index of the group under construction
+    var i: usize = 1;
+    while (i <= info.items.len) : (i += 1) {
+        const run_end = i == info.items.len or
+            !info.items[i].patch.eql(&info.items[write].patch);
+        if (run_end) {
+            const keep = info.items[write].positions.items.len >= kMinPatchOccurrences;
+            if (!keep) {
+                info.items[write].deinit(allocator);
+            }
+            write += @intFromBool(keep);
+            if (i < info.items.len and write != i) {
+                info.items[write] = info.items[i];
+            }
+        } else {
+            try info.items[write].positions.appendSlice(
                 allocator,
                 info.items[i].positions.items,
             );
             info.items[i].deinit(allocator);
-        } else {
-            if (info.items[unique].positions.items.len >= kMinPatchOccurrences) {
-                unique += 1;
-            }
-            info.items[unique] = info.items[i];
         }
     }
-    if (info.items[unique].positions.items.len >= kMinPatchOccurrences) {
-        unique += 1;
-    }
-    info.shrinkRetainingCapacity(unique);
+    info.shrinkRetainingCapacity(write);
 
     var max_patch_size: usize = 0;
     for (info.items) |*p| {

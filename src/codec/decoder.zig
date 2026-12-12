@@ -12,6 +12,7 @@ const nlee = @import("bits").nlee;
 
 const size_mod = @import("headers").size;
 const metadata_mod = @import("headers").metadata;
+const color_mod = @import("headers").color;
 const frame_mod = @import("headers").frame;
 const toc_mod = @import("headers").toc;
 const container_mod = @import("headers").container;
@@ -69,6 +70,11 @@ pub const DecodeOptions = struct {
     /// When set and the file carries an ICC profile, receives an
     /// allocator-owned copy of the raw ICC bytes (caller frees).
     icc_out: ?*?[]u8 = null,
+    /// When set, receives a copy of the decoded `ImageMetadata`'s
+    /// ColorEncoding (plain data; pair it with `icc_out` for the want_icc
+    /// case) — used by the PNG writer to tag the output image with the
+    /// codestream's color declaration.
+    color_out: ?*color_mod.ColorEncoding = null,
     /// Lossy (VarDCT) frames decode to linear-sRGB float samples instead
     /// of the sRGB-encoded integer output (djxl PFM-style).
     prefer_linear_float: bool = false,
@@ -101,6 +107,7 @@ pub fn decode(allocator: Allocator, input: []const u8, options: DecodeOptions) D
     var metadata = metadata_mod.ImageMetadata.init(allocator);
     defer metadata.deinit();
     try metadata.read(&br);
+    if (options.color_out) |co| co.* = metadata.color_encoding;
     var ctd = metadata_mod.CustomTransformData{};
     try ctd.read(&br, metadata.xyb_encoded);
     if (metadata.color_encoding.want_icc) {

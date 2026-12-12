@@ -410,14 +410,6 @@ fn encodeCommand(
     }
     if (num_positional != 2) return error.MissingArguments;
 
-    const input = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        positional[0],
-        allocator,
-        .limited(1 << 31),
-    );
-    defer allocator.free(input);
-
     var icc_bytes: []const u8 = &.{};
     if (icc_path) |path| {
         icc_bytes = try std.Io.Dir.cwd().readFileAlloc(
@@ -432,7 +424,7 @@ fn encodeCommand(
     var writer = jxl.base.BitWriter.init(allocator);
     defer writer.deinit();
 
-    const encode_opts = jxl.codec.encoder.EncodeOptions{
+    var encode_opts = jxl.codec.encoder.EncodeOptions{
         .group_size_shift = group_size_shift,
         .responsive = responsive,
         .progressive = progressive,
@@ -454,12 +446,102 @@ fn encodeCommand(
         .progressive_ac = progressive_ac,
     };
 
+    // --- Input dispatch ---
+    // PNG streams scanline by scanline (the source file never sits whole
+    // in memory); PNM/PFM buffer the file but release it as soon as the
+    // pixels are decoded, so the encoder runs without the input copy.
+    var in_file = try std.Io.Dir.cwd().openFile(io, positional[0], .{});
+    defer in_file.close(io);
+    var in_file_buf: [64 * 1024]u8 = undefined;
+    var in_file_reader = in_file.reader(io, &in_file_buf);
+    const magic: []const u8 = in_file_reader.interface.peek(8) catch &.{};
+
+    if (jxl.png.isPng(magic)) {
+        // PNG input: streamed decode with color-metadata passthrough.
+        var src = try jxl.png.read(allocator, &in_file_reader.interface);
+        defer src.pixels.deinit();
+        defer if (src.color.icc) |b| allocator.free(b);
+        const pb = &src.pixels;
+
+        if (icc_bytes.len == 0) {
+            // PNG priority order: cICP > iCCP > sRGB > cHRM/gAMA.
+            const plan = jxl.png.jxlColorPlan(pb.layout == .gray, src.color);
+            if (plan.icc.len > 0) {
+                encode_opts.icc = plan.icc;
+            } else if (plan.encoding) |ce| {
+                encode_opts.color_encoding = ce;
+            } else if (plan.dropped) {
+                try stderr.print(
+                    "warning: {s}: unsupported PNG color metadata; pixels encode as sRGB\n",
+                    .{positional[0]},
+                );
+                try stderr.flush();
+            }
+        } else if (src.color.cicp != null or src.color.srgb_intent != null or
+            src.color.gamma != null or src.color.chromaticities != null or
+            src.color.icc != null)
+        {
+            try stderr.print(
+                "note: --icc overrides the PNG color metadata\n",
+                .{},
+            );
+            try stderr.flush();
+        }
+
+        try encodeIntPixels(allocator, pb, encode_opts, distance, &writer);
+        writer.zeroPadToByte();
+        const out_bytes = try writer.takeBytes();
+        defer allocator.free(out_bytes);
+
+        const out_file = try std.Io.Dir.cwd().createFile(
+            io,
+            positional[1],
+            .{},
+        );
+        defer out_file.close(io);
+        try out_file.writeStreamingAll(io, out_bytes);
+
+        const in_stat = std.Io.Dir.cwd().statFile(io, positional[0], .{}) catch null;
+        const in_len: usize = if (in_stat) |st| @intCast(st.size) else 0;
+        try stderr.print(
+            "{s}: {d}x{d} {d}-bit{s}{s}{s}{s} -> {s}: {d} bytes ({d:.2}x)\n",
+            .{
+                positional[0],
+                pb.xsize,
+                pb.ysize,
+                pb.bitdepth,
+                if (pb.has_alpha) "+alpha" else "",
+                if (encode_opts.icc.len > 0) " +icc" else "",
+                if (encode_opts.color_encoding != null) " +color-md" else "",
+                if (distance > 0) " lossy" else "",
+                positional[1],
+                out_bytes.len,
+                if (out_bytes.len > 0)
+                    @as(f64, @floatFromInt(in_len)) / @as(f64, @floatFromInt(out_bytes.len))
+                else
+                    0,
+            },
+        );
+        return;
+    }
+
+    // PNM/PFM input: whole-file buffer (released right after the pixel
+    // decode, before the encoder allocates its planes).
+    const input = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        positional[0],
+        allocator,
+        .limited(1 << 31),
+    );
+
     if (jxl.pnm.isPfm(input)) {
         // Float input (PFM): fp32 by default, --float16 for binary16.
+        const input_len = input.len;
         var fb = try jxl.pnm.readFloat(
             allocator,
             input,
         );
+        allocator.free(input);
         defer fb.deinit();
         try jxl.codec.encoder.encodeFloat(
             allocator,
@@ -478,7 +560,7 @@ fn encodeCommand(
         defer file.close(io);
         try file.writeStreamingAll(io, out_bytes);
         const ratio = if (out_bytes.len > 0)
-            @as(f64, @floatFromInt(input.len)) / @as(f64, @floatFromInt(out_bytes.len))
+            @as(f64, @floatFromInt(input_len)) / @as(f64, @floatFromInt(out_bytes.len))
         else
             0;
         try stderr.print(
@@ -497,25 +579,14 @@ fn encodeCommand(
         return;
     }
 
+    const input_len = input.len;
     var pb = try jxl.pnm.read(allocator, input);
+    // The input copy is dead weight from here on: the encoder works on
+    // the pixel buffer (and its own planes).
+    allocator.free(input);
     defer pb.deinit();
 
-    if (distance > 0) {
-        // Lossy VarDCT (cjxl `-d D`): the XYB patch subset.
-        try jxl.codec.encoder.encodeLossy(
-            allocator,
-            &pb,
-            encode_opts,
-            &writer,
-        );
-    } else {
-        try jxl.codec.encoder.encode(
-            allocator,
-            &pb,
-            encode_opts,
-            &writer,
-        );
-    }
+    try encodeIntPixels(allocator, &pb, encode_opts, distance, &writer);
     writer.zeroPadToByte();
     const out_bytes = try writer.takeBytes();
     defer allocator.free(out_bytes);
@@ -529,7 +600,7 @@ fn encodeCommand(
     try file.writeStreamingAll(io, out_bytes);
 
     const ratio = if (out_bytes.len > 0)
-        @as(f64, @floatFromInt(input.len)) / @as(f64, @floatFromInt(out_bytes.len))
+        @as(f64, @floatFromInt(input_len)) / @as(f64, @floatFromInt(out_bytes.len))
     else
         0;
     try stderr.print(
@@ -547,6 +618,33 @@ fn encodeCommand(
             ratio,
         },
     );
+}
+
+/// Encodes integer pixels with either the lossless modular or the lossy
+/// VarDCT path (cjxl `-d D`).
+fn encodeIntPixels(
+    allocator: std.mem.Allocator,
+    pb: *const jxl.codec.pixel.PixelBuffer,
+    encode_opts: jxl.codec.encoder.EncodeOptions,
+    distance: f32,
+    writer: *jxl.base.BitWriter,
+) !void {
+    if (distance > 0) {
+        // Lossy VarDCT (cjxl `-d D`): the XYB patch subset.
+        try jxl.codec.encoder.encodeLossy(
+            allocator,
+            pb,
+            encode_opts,
+            writer,
+        );
+    } else {
+        try jxl.codec.encoder.encode(
+            allocator,
+            pb,
+            encode_opts,
+            writer,
+        );
+    }
 }
 
 fn decodeCommand(
@@ -584,18 +682,24 @@ fn decodeCommand(
         allocator,
         .limited(1 << 31),
     );
-    defer allocator.free(input);
 
     var icc_bytes: ?[]u8 = null;
     defer if (icc_bytes) |b| allocator.free(b);
+    // For PNG output the codestream's color declaration tags the file:
+    // pass icc_out/color_out unconditionally (both cheap).
+    var ce_out: jxl.header.color.ColorEncoding = .{};
     var img = try jxl.codec.decoder.decode(
         allocator,
         input,
         .{
-            .icc_out = if (icc_path != null) &icc_bytes else null,
+            .icc_out = if (icc_path != null or hasPngExtension(positional[1])) &icc_bytes else null,
+            .color_out = if (hasPngExtension(positional[1])) &ce_out else null,
             .prefer_linear_float = linear,
         },
     );
+    // The whole-file input is dead from here on; release it before the
+    // output stage allocates.
+    allocator.free(input);
     defer img.deinit();
 
     if (icc_path) |path| {
@@ -614,6 +718,60 @@ fn decodeCommand(
         } else {
             try stderr.print("icc: none embedded\n", .{});
         }
+    }
+
+    if (hasPngExtension(positional[1])) {
+        switch (img) {
+            .float => {
+                try stderr.print(
+                    "error: {s}: PNG cannot carry float samples; use a .pfm output name (or --linear)\n",
+                    .{positional[1]},
+                );
+                try stderr.flush();
+                return error.FloatPngOutput;
+            },
+            .int => |*pb| {
+                const out_color = jxl.png.pngColorFromJxl(&ce_out, icc_bytes);
+                if (ce_out.want_icc and icc_bytes != null and out_color != .icc) {
+                    try stderr.print(
+                        "warning: embedded ICC profile is not a PNG-serializable matrix/TRC profile; tagging sRGB instead\n",
+                        .{},
+                    );
+                    try stderr.flush();
+                }
+                const out_file = try std.Io.Dir.cwd().createFile(
+                    io,
+                    positional[1],
+                    .{},
+                );
+                defer out_file.close(io);
+                var out_file_buf: [64 * 1024]u8 = undefined;
+                var out_writer = out_file.writer(io, &out_file_buf);
+                try jxl.png.write(allocator, &out_writer.interface, pb, out_color);
+                try out_writer.interface.flush();
+                const out_stat = std.Io.Dir.cwd().statFile(io, positional[1], .{}) catch null;
+                try stderr.print(
+                    "{s}: {d}x{d} {d}-bit{s}{s} -> {s}: {d} bytes\n",
+                    .{
+                        positional[0],
+                        pb.xsize,
+                        pb.ysize,
+                        pb.bitdepth,
+                        if (pb.has_alpha) "+alpha" else "",
+                        switch (out_color) {
+                            .icc => " +icc",
+                            .cicp => " +cicp",
+                            .srgb => " +srgb",
+                            .gamma_chromaticities => " +gAMA/cHRM",
+                            .none => "",
+                        },
+                        positional[1],
+                        if (out_stat) |st| st.size else 0,
+                    },
+                );
+            },
+        }
+        return;
     }
 
     switch (img) {
@@ -667,6 +825,12 @@ fn decodeCommand(
             );
         },
     }
+}
+
+/// True when the output name requests PNG (the .png extension, like cjxl
+/// picking its format by extension).
+fn hasPngExtension(path: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".png");
 }
 
 /// Decodes an animation into per-frame PAM files `<out_prefix>_NNNN.pam`
@@ -939,6 +1103,12 @@ fn encodeAnimCommand(
         }
         frames.deinit(allocator);
     }
+
+    // PNG frames stream in with their color metadata; the first frame's
+    // color plan tags the codestream (all frames share one header).
+    var anim_icc: ?[]u8 = null;
+    defer if (anim_icc) |b| allocator.free(b);
+    var anim_encoding: ?jxl.header.color.ColorEncoding = null;
     for (inputs.items[1..]) |path| {
         const data = try std.Io.Dir.cwd().readFileAlloc(
             io,
@@ -951,7 +1121,27 @@ fn encodeAnimCommand(
             jxl.codec.pixel.PixelBuffer,
         );
         errdefer allocator.destroy(pb);
-        pb.* = try jxl.pnm.read(allocator, data);
+        if (jxl.png.isPng(data)) {
+            var input: std.Io.Reader = .fixed(data);
+            const src = try jxl.png.read(allocator, &input);
+            pb.* = src.pixels;
+            const plan = jxl.png.jxlColorPlan(pb.layout == .gray, src.color);
+            if (frames.items.len == 0) {
+                anim_icc = src.color.icc;
+                anim_encoding = plan.encoding;
+            } else {
+                if (src.color.icc) |b| allocator.free(b);
+                if (anim_icc != null or anim_encoding != null) {
+                    try stderr.print(
+                        "note: {s}: animation color metadata follows the first frame's\n",
+                        .{path},
+                    );
+                    try stderr.flush();
+                }
+            }
+        } else {
+            pb.* = try jxl.pnm.read(allocator, data);
+        }
         try frames.append(allocator, pb);
     }
 
@@ -979,6 +1169,8 @@ fn encodeAnimCommand(
             .effort = effort,
             .patches = patches,
             .group_order = group_order,
+            .icc = if (anim_icc) |b| b else &.{},
+            .color_encoding = anim_encoding,
         },
         &w,
     );

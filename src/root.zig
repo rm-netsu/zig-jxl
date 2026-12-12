@@ -75,6 +75,7 @@ pub const vardct = struct {
     pub const lossy = @import("vardct/lossy.zig");
 };
 pub const pnm = @import("pnm.zig");
+pub const png = @import("png.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -105,4 +106,6 @@ test {
     _ = @import("codec/tests_lossy.zig");
     _ = @import("jpeg/tests_roundtrip.zig");
     _ = @import("pnm.zig");
+    _ = @import("png.zig");
+    _ = @import("tests_png.zig");
 }

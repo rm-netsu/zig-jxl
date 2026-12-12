@@ -23,6 +23,10 @@
             .url = "git+https://github.com/rm-netsu/zig-bitio.git?ref=v0.2.0#3a0dd6dbe2c5ace0c21d19199bcfa20624af1b0f",
             .hash = "bitio-0.2.0-Zz2ew1IjAgCgZG0Uih2AmsPQzsGNBWGGWzSMIM0N4lCk",
         },
+        .png = .{
+            .url = "https://github.com/rm-netsu/zig-png/archive/083f07f62fcfb96b9f321e4fb0861019c9ec8036.tar.gz",
+            .hash = "png-0.2.0-s41o5gNUAgAJTw_Un9rAGGeS8TuAzrVJqEQhOMkt6lX7",
+        },
         .brotli = .{
             .url = "git+https://github.com/rm-netsu/zig-brotli.git#0c14a614e5423d0d4c27ab0b07ab6536a400e155",
             .hash = "brotli-0.9.0-OU5UeDJyCgBN7iZgsxuBfQzTcT3o4RpvMWNWMj10g2Ar",
