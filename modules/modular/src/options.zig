@@ -79,6 +79,12 @@ pub const ModularOptions = struct {
     max_chan_size: usize = 0xFFFFFF,
     /// Fraction of pixels sampled for MA tree training.
     nb_repeats: f32 = 0.5,
+    /// Gather-only override of `nb_repeats` (this port's encoder knob:
+    /// scales the GatherTreeData sampling fraction without touching the
+    /// CollectPixelSamples property-quantization fraction, which keeps
+    /// following the effort tier's `nb_repeats` exactly like libjxl).
+    /// null = use `nb_repeats`.
+    nb_repeats_gather: ?f32 = null,
     /// Maximum number of previous-channel properties.
     max_properties: u32 = 0,
     /// Alternative heuristics; default {0, 1, 15, 9, 10, 11, 12, 13}.

@@ -10,6 +10,11 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                   [--channel-colors-group-pct F] [--icc <file.icc>]
                   [--resampling 1|2|4|8] [--effort 1..10] [--group-order 0|1]
                   [--patches -1|0|1]   # reference patches (cjxl --patches)
+                  [--nb-repeats F]     # MA-tree training sampling fraction
+                                       # 0..1 (default: effort tier's
+                                       # libjxl nb_repeats — e7 0.5,
+                                       # e9/e10 0.65; 1 = train on every
+                                       # pixel, best ratio, slowest)
                   [--timing]           # per-stage encode timing to stderr
                   [-d/--distance D]    # lossy VarDCT (RGB input, D > 0);
                                        # patches default on at effort >= 7

@@ -812,8 +812,14 @@ pub fn trainTree(
         try tree.append(allocator, ma.PropertyDecisionNode.leaf(ts.predictorFromIndex(0), 0, 1));
         return tree;
     }
-    // All pixels are sampled: pixel_fraction == 1.
-    const required_cost: f32 = 1.0 * 0.9 + 0.1;
+    // libjxl LearnTree: the split threshold scales with the achieved
+    // sampling fraction, so a partially-sampled tree stops growing at the
+    // same relative cost as a fully-sampled one.
+    const pixel_fraction: f32 = if (total_pixels == 0)
+        1.0
+    else
+        @as(f32, @floatFromInt(ts.numSamples())) / @as(f32, @floatFromInt(total_pixels));
+    const required_cost: f32 = pixel_fraction * 0.9 + 0.1;
     ts.allSamplesDone();
     ma_encode.timing = timing;
     const t_split = timingStageStart();
@@ -853,7 +859,22 @@ fn gatherTreeData(
     defer wp_learn.deinit(allocator);
     var predictions = [_]pixel_type_w{0} ** options.kNumModularEncoderPredictors;
 
-    try ts.prepareForSamples(ch.w * ch.h + 64);
+    // libjxl GatherTreeData sampling: a fraction `nb_repeats` of the
+    // pixels trains the tree (per-channel floor 1024/(w*h) so small
+    // channels — palette meta channels — contribute fully); the gate is
+    // the fixed-seed xorshift128+ `use_sample` with
+    // threshold = (2^32-1) * fraction over the sum's high 32 bits.
+    // The WP error state stays exact: `updateErrors` runs on every pixel
+    // whether sampled or not, so sampled pixels see identical predictions.
+    var pixel_fraction: f64 = @min(1.0, @as(f64, opts.nb_repeats_gather orelse opts.nb_repeats));
+    if (pixel_fraction > 0) {
+        const channel_floor: f64 = @min(1.0, 1024.0 / @as(f64, @floatFromInt(ch.w * ch.h)));
+        pixel_fraction = @max(pixel_fraction, channel_floor);
+    }
+    const sample_threshold: u64 = @intFromFloat(@as(f64, @floatFromInt(std.math.maxInt(u32))) * pixel_fraction);
+    var sample_rng: [2]u64 = .{ 0x94D049BB133111EB, 0xBF58476D1CE4E5B9 };
+
+    try ts.prepareForSamples(@as(usize, @intFromFloat(pixel_fraction * @as(f64, @floatFromInt(ch.w * ch.h)))) + 64);
 
     var y: usize = 0;
     while (y < ch.h) : (y += 1) {
@@ -866,14 +887,28 @@ fn gatherTreeData(
         // exactly the same values, so the gathered samples are identical.
         const nec_ok = y > 1 and ch.w > 4;
         for (0..ch.w) |x| {
-            if (nec_ok and x > 1 and x + 2 < ch.w) {
-                context_predict.predictLearnAllNEC(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
-            } else {
-                context_predict.predictLearnAll(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
-            }
             const val: pixel_type = row[x];
             total_pixels.* += 1;
-            try ts.addSample(val, properties, &predictions);
+            // xorshift128+ use_sample (libjxl GatherTreeData): one draw per
+            // pixel, consumed in raster order.
+            const s1: u64 = sample_rng[0];
+            const s0: u64 = sample_rng[1];
+            const sum_bits: u64 = s1 +% s0;
+            sample_rng[0] = s0;
+            const s1x = (s1 ^ (s1 << 23)) ^ s0 ^ ((s1 ^ (s1 << 23)) >> 18) ^ (s0 >> 5);
+            sample_rng[1] = s1x;
+            if ((sum_bits >> 32) <= sample_threshold) {
+                // Sampled pixel: fill properties + all predictor guesses
+                // and add the sample. Non-sampled pixels skip the whole
+                // prediction pass (only the WP error update below runs);
+                // properties and predictions carry no state between pixels.
+                if (nec_ok and x > 1 and x + 2 < ch.w) {
+                    context_predict.predictLearnAllNEC(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
+                } else {
+                    context_predict.predictLearnAll(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
+                }
+                try ts.addSample(val, properties, &predictions);
+            }
             wp_learn.updateErrors(val, x, y, ch.w);
         }
     }

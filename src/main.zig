@@ -255,6 +255,7 @@ fn encodeCommand(
     var ec_resampling: u32 = 0;
     var float16 = false;
     var effort: u32 = 7;
+    var nb_repeats: ?f32 = null;
     var group_order = false;
     var patches: jxl.patches.enc_patches.PatchOverride = .default;
     var distance: f32 = 0;
@@ -276,6 +277,12 @@ fn encodeCommand(
                 10,
             );
             if (group_size_shift > 3) return error.InvalidGroupSizeShift;
+        } else if (std.mem.eql(u8, arg, "--nb-repeats")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const v = try std.fmt.parseFloat(f32, args[i]);
+            if (!(v >= 0 and v <= 1)) return error.InvalidNbRepeats;
+            nb_repeats = v;
         } else if (std.mem.eql(u8, arg, "--timing")) {
             jxl.codec.encoder.timing = true;
         } else if (std.mem.eql(u8, arg, "--effort") or
@@ -439,6 +446,7 @@ fn encodeCommand(
         .ec_resampling = ec_resampling,
         .float16 = float16,
         .effort = effort,
+        .nb_repeats_override = nb_repeats,
         .patches = patches,
         .group_order = group_order,
         .free_input_pixels = true,

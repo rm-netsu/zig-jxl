@@ -134,6 +134,13 @@ pub const EncodeOptions = struct {
     /// faster tiers (falcon/thunder/lightning use fixed trees, cheetah
     /// and faster skip the local transform search).
     effort: u32 = 7,
+    /// Override the MA-tree training sampling fraction (0..1; null = the
+    /// effort tier's libjxl `nb_repeats`: e5 0.25, e6 0.35, e7 0.5,
+    /// e8 0.55, e9/e10 0.65, e4 0.15). 1.0 trains on every pixel (the
+    /// historical behavior of this port — best ratio, slowest); lower
+    /// values trade ratio for encode time and tree-training RAM. The
+    /// per-channel floor 1024/(w*h) always applies.
+    nb_repeats_override: ?f32 = null,
     /// cparams.patches (cjxl `--patches=0|1`, PatchOverride):
     /// `.default` enables the search at effort >= 7 (libjxl
     /// FindTextLikePatches: speed_tier <= kSquirrel unless forced),
@@ -212,6 +219,13 @@ const TierParams = struct {
     /// Number of weighted-predictor modes searched per stream
     /// (tortoise/glacier 5, kitten 2, otherwise 1 = mode 0).
     wp_modes: usize,
+    /// `ModularOptions::nb_repeats`: the fraction of pixels fed to MA
+    /// tree training (libjxl GatherTreeData samples with xorshift128+
+    /// `use_sample`; the per-tier multipliers of the 0.5 default: hare x0.5,
+    /// wombat x0.7, squirrel x1.0, kitten x1.1, tortoise/glacier x1.3,
+    /// default x0.3; the learned-tree threshold scales with the achieved
+    /// fraction via `required_cost = fraction*0.9 + 0.1` in LearnTree).
+    nb_repeats: f32,
     /// Fixed tree instead of a learned one (thunder = gradient-over-
     /// gradient-property, falcon = weighted-over-WP-property, lightning =
     /// a single gradient leaf; null at cheetah and slower).
@@ -236,6 +250,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = true,
             .local_palettes = true,
             .wp_modes = 5,
+            .nb_repeats = 0.5 * 1.3,
             .fixed_tree = null,
             .drop_group_prop_few_streams = false,
             .histo = .{
@@ -254,6 +269,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = true,
             .local_palettes = true,
             .wp_modes = 2,
+            .nb_repeats = 0.5 * 1.1,
             .fixed_tree = null,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -272,6 +288,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = true,
             .wp_modes = 1,
+            .nb_repeats = 0.5,
             .fixed_tree = null,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -292,6 +309,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = true,
             .wp_modes = 1,
+            .nb_repeats = 0.5 * 0.7,
             .fixed_tree = null,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -310,6 +328,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = true,
             .wp_modes = 1,
+            .nb_repeats = 0.5 * 0.5,
             .fixed_tree = null,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -331,6 +350,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = false,
             .wp_modes = 1,
+            .nb_repeats = 0.5 * 0.3,
             .fixed_tree = null,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -352,6 +372,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = false,
             .wp_modes = 1,
+            .nb_repeats = 0,
             .fixed_tree = .wp_fixed,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -370,6 +391,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = false,
             .wp_modes = 1,
+            .nb_repeats = 0,
             .fixed_tree = .gradient_fixed,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -388,6 +410,7 @@ fn tierParams(effort: u32) TierParams {
             .palette_reverts = false,
             .local_palettes = false,
             .wp_modes = 1,
+            .nb_repeats = 0,
             .fixed_tree = .gradient_leaf,
             .drop_group_prop_few_streams = true,
             .histo = .{
@@ -1121,6 +1144,14 @@ const FrameEncoder = struct {
         const tier = self.tier;
         self.modular_options.max_chan_size = self.fd.group_dim;
         self.modular_options.predictor = self.predictorSet();
+        // Tier sampling (libjxl `nb_repeats` ladder): GatherTreeData
+        // samples this fraction of pixels; CollectPixelSamples (property
+        // quantization) uses the same field x0.1 inside trainTree. The
+        // EncodeOptions override scales only the gather phase, so
+        // `--nb-repeats 1` reproduces the pre-sampling full-training
+        // behavior bit-exactly.
+        self.modular_options.nb_repeats = tier.nb_repeats;
+        self.modular_options.nb_repeats_gather = self.opts.nb_repeats_override;
         stream.timing = timing;
         {
             const t = stageStart();

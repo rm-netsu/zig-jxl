@@ -28,44 +28,62 @@ Corpus totals:
 | encoder | settings | bytes | vs `cjxl -d 0 -e 7` |
 |---|---|---:|---:|
 | cjxl | `-d 0 -e 7` (default effort) | 13,683,992 | — |
-| **zig-jxl** | **`-e 7` (default)** | **13,270,173** | **−3.0%** |
+| **zig-jxl** | **`-e 7` (default)** | **13,432,397** | **−1.8%** |
+| zig-jxl | `-e 7 --nb-repeats 1` (full-pixel training) | 13,270,173 | −3.0% |
 | cjxl | `-d 0 -e 9` | 13,311,401 | −2.7% |
-| **zig-jxl** | **`-e 9`** | **12,783,486** | **−6.6%** (−4.0% vs cjxl e9) |
+| **zig-jxl** | **`-e 9` (default)** | **12,833,126** | **−6.2%** (−3.6% vs cjxl e9) |
+| zig-jxl | `-e 9 --nb-repeats 1` (b05ea7c measurement) | 12,783,486 | −6.6% (−4.0% vs cjxl e9) |
 | cjxl | `-d 0 -e 10` (max effort) | 12,692,076 | −7.2% |
-| zig-jxl | `-e 10` (max effort) | 12,763,962 | −6.7% (+0.6% vs cjxl e10) |
+| zig-jxl | `-e 10 --nb-repeats 1` (b05ea7c measurement) | 12,763,962 | −6.7% (+0.6% vs cjxl e10) |
 | cjxl | `-d 0 -e 7 -R 1` (squeeze) | 17,615,495 | +28.7% |
 
-Read: zig-jxl's **default** beats cjxl's default on every image; zig-jxl
-`-e 9` beats cjxl's `-e 9` by 4% by corpus total (6.1% per-image mean)
-and comes within 0.7% of cjxl's 20-50x-slower max effort; at equal max
-effort the two implementations are at parity (+0.6% total, per-image
-within −0.9%…+2.1%).
+Read: zig-jxl's **default** beats cjxl's default on 6 of 7 images
+(−3.1%…−11.9%, the exception being the noisiest photo at +0.5%) and by
+−1.8% corpus total, while training its tree on a 50% pixel sample —
+exactly the sampling discipline cjxl itself uses at effort 7; asking
+for the full-pixel training back (`--nb-repeats 1`) restores the
+previous −3.0% total (cjxl beaten on every image). At efforts 9-10 both
+encoders sample 65%, and zig-jxl's default `-e 9` still beats cjxl's
+`-e 9` by 3.6% corpus total (−0.9%…−14.9% per image) at 0.39% above
+its own full-training sizes.
 
-Per image (PNG size, then lossless JXL size):
+Per image (PNG size, then lossless JXL size; the zig-jxl e9/e10 columns
+are the b05ea7c full-pixel-training measurements, kept for reference —
+the current e9/e10 defaults sample 65% like cjxl, see the sampling-round
+section below; e7 is the current default):
 
-| image | type | PNG | cjxl e7 | zig-jxl e7 | cjxl e9 | cjxl e10 | zig-jxl e9 | zig-jxl e10 |
+| image | type | PNG | cjxl e7 | zig-jxl e7 | cjxl e9 | cjxl e10 | zig-jxl e9¹ | zig-jxl e10¹ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| 28d9c7a7… | photo RGBA | 5,410,279 | 2,386,238 | 2,358,742 | 2,292,118 | 2,263,972 | 2,211,785 | 2,257,458 |
-| 6af6ce44… | photo RGBA | 8,735,096 | 5,287,286 | 5,115,651 | 5,259,074 | 5,018,048 | 5,014,882 | 5,017,346 |
-| (sample A) | art RGB | 1,813,405 | 1,108,011 | 1,070,423 | 1,063,590 | 1,012,488 | 1,011,606 | 1,010,208 |
-| (sample B) | web art RGBA | 140,387 | 81,083 | 69,097 | 75,700 | 63,059 | 63,192 | 62,653 |
-| fdff4b67… | art RGBA | 349,759 | 183,968 | 173,885 | 180,181 | 168,197 | 165,989 | 167,623 |
-| (sample C) | art RGB | 3,671,974 | 2,413,032 | 2,335,110 | 2,297,640 | 2,192,388 | 2,195,330 | 2,192,453 |
-| (sample D) | art RGB | 3,330,507 | 2,224,374 | 2,147,265 | 2,143,098 | 2,065,334 | 2,029,292 | 2,056,221 |
+| 28d9c7a7… | photo RGBA | 5,410,279 | 2,386,238 | 2,398,103 | 2,292,118 | 2,263,972 | 2,211,785 | 2,257,458 |
+| 6af6ce44… | photo RGBA | 8,735,096 | 5,287,286 | 5,124,281 | 5,259,074 | 5,018,048 | 5,014,882 | 5,017,346 |
+| (sample A) | art RGB | 1,813,405 | 1,108,011 | 1,091,864 | 1,063,590 | 1,012,488 | 1,011,606 | 1,010,208 |
+| (sample B) | web art RGBA | 140,387 | 81,083 | 71,442 | 75,700 | 63,059 | 63,192 | 62,653 |
+| fdff4b67… | art RGBA | 349,759 | 183,968 | 173,685 | 180,181 | 168,197 | 165,989 | 167,623 |
+| (sample C) | art RGB | 3,671,974 | 2,413,032 | 2,371,310 | 2,297,640 | 2,192,388 | 2,195,330 | 2,192,453 |
+| (sample D) | art RGB | 3,330,507 | 2,224,374 | 2,148,712 | 2,143,098 | 2,065,334 | 2,029,292 | 2,056,221 |
 
-The multi-megapixel images take 13-16 minutes per encode at efforts 9-10
-on this machine (see the timing table). The per-image pattern: at equal
-max effort the two implementations are at parity (zig-jxl −0.9% on the
-web-art image to +2.1% on the noisiest photo, +0.5% geometric mean);
-zig-jxl `-e 9` alone matches cjxl's max effort on average (+0.8%
-geometric mean, −0.2%…+2.4% per image) and beats cjxl's own `-e 9`
-by 1.2-16.7% per image (cjxl's e9 still runs its streaming handicap on
-> 8-group images).
+¹ measured with full-pixel tree training (`--nb-repeats 1` behavior);
+spot re-measurement on the current binary: (sample B) 63,059,
+fdff4b67… 168,197, (sample A) 1,012,720 — within −0.2%…+1.3%
+of the tabled values (the b05ea7c run predates the final predictor-set
+policy details).
 
-Timings (2-core VM, single-threaded encode, ReleaseFast; efforts 9-10
-reach ~16 minutes on the multi-megapixel images):
+The multi-megapixel images took 13-16 minutes per encode at efforts 9-10
+with full-pixel training (see the timing table); the 65% sampling of the
+current e9/e10 defaults cuts roughly 30% off that (spot-measured
+1.38-1.41x on the two smallest images). The per-image pattern: at equal
+max effort with full training the two implementations are at parity
+(zig-jxl −0.9% on the web-art image to +2.1% on the noisiest photo,
++0.5% geometric mean); zig-jxl `-e 9 --nb-repeats 1` alone matched
+cjxl's max effort on average and beat cjxl's own `-e 9` by 1.2-16.7%
+per image (cjxl's e9 still runs its streaming handicap on > 8-group
+images).
 
-| image | cjxl e7 | zig-jxl e7 | cjxl e10 | zig-jxl e10 |
+Timings (2-core VM, single-threaded encode, ReleaseFast, full-pixel
+training — the pre-sampling encoder; efforts 9-10 reached ~16 minutes
+on the multi-megapixel images):
+
+| image | cjxl e7 | zig-jxl e7 (full training) | cjxl e10 | zig-jxl e10 (full training) |
 |---|---:|---:|---:|---:|
 | 28d9c7a7… | 6.3 s | 123.1 s | 256.0 s | 793.0 s |
 | 6af6ce44… | 9.7 s | 292.0 s | 215.7 s | 649.3 s |
@@ -82,16 +100,21 @@ cjxl 0.12 routes **lossless efforts 7-9 through the streaming encoder**
 image has more than 8 groups: the streaming path encodes per-group local
 MA trees (no shared global tree) to keep memory flat, which costs ratio.
 Only effort 10 (kGlacier) always takes the classic path with one learned
-global tree. zig-jxl always takes the classic path, so:
+global tree. zig-jxl always takes the classic path, so even with
+cjxl's own 50% training sample:
 
 - 6 of the 7 sample images have > 8 groups → cjxl e7/e9 run handicapped;
-  zig-jxl's default beats cjxl's default on every single image
-  (−1.1% on the noisiest photo up to −14.8% on the web-art image,
-  −5.1% per-image geometric mean, −3.0% by corpus total).
-- At equal **max** effort the two implementations are at parity
-  (same algorithm family, bit-compatible streams): zig-jxl `-e 10` vs
-  `cjxl -d 0 -e 10` land within −0.9%…+2.1% per image (+0.5% mean,
-  +0.6% by corpus total).
+  zig-jxl's default beats cjxl's default on 6 of 7 images (−1.5% on
+  mixed art, −3.1% on the smoothest photo, −5.6% and −11.9% on the
+  small RGBA art images; +0.5% on the noisiest photo, where the sampled
+  14-predictor search loses slightly more tree accuracy than cjxl's
+  2-predictor one), −1.8% by corpus total and −3.9% per-image geometric
+  mean. With `--nb-repeats 1` (full training) it wins every image
+  (−1.1%…−14.8%, −5.1% geometric mean, −3.0% total).
+- At equal **max** effort with full training the two implementations are
+  at parity (same algorithm family, bit-compatible streams): zig-jxl
+  `-e 10 --nb-repeats 1` vs `cjxl -d 0 -e 10` land within −0.9%…+2.1%
+  per image (+0.5% mean, +0.6% by corpus total).
 
 ## Where zig-jxl deviates from libjxl on purpose
 
@@ -103,9 +126,13 @@ global tree. zig-jxl always takes the classic path, so:
    2.0% (mixed art) to 7.1% (web art) larger than the Variable-set output
    at effort 7, and the Zero-set squeeze output 0.2-0.6% larger than
    Variable — at the cost of a somewhat larger tree and slower training.
-2. **Full-pixel tree training** — libjxl samples 50% of pixels
-   (`nb_repeats = 0.5`) for tree training; zig-jxl samples every pixel
-   (documented in the README's limitations; slower, never worse).
+   This is why zig-jxl's tree search remains ~7x the per-split work of
+   cjxl's even at equal sampling fractions.
+2. **Tree-training sampling was full until the sampling round** — the
+   port used to train on every pixel (better ratio, much slower); it now
+   follows libjxl's `nb_repeats` ladder exactly (see the sampling-round
+   section), with `--nb-repeats 1` as the documented escape hatch back
+   to full training.
 
 ## Notes for reading the table
 
@@ -170,3 +197,68 @@ group-covered full-image planes freed as soon as they are dead.
 Two "obvious" wins were measured and rejected as regressions (a fused
 all-predictor histogram fill and a single-valued-property skip) — the
 code comments at the call sites explain why.
+
+## Encode performance: the sampling round
+
+The `--timing` instrumentation showed ~92% of the default-effort encode
+inside MA-tree training, and the one big algorithmic gap left to libjxl:
+the port trained its tree on every pixel, libjxl samples a per-effort
+fraction (`nb_repeats`). This round ports libjxl's sampling exactly —
+the fixed-seed xorshift128+ `use_sample` gate, the per-channel
+`1024/(w·h)` floor, the `required_cost = fraction·0.9+0.1` threshold
+scaling — plus one port-side extra: a non-sampled pixel skips property
+computation and all 14 predictor evaluations (libjxl computes them and
+throws them away; only the WP error update must run on every pixel, and
+it does). `--nb-repeats F` (encoder option `nb_repeats_override`)
+rescales the gather fraction only; `--nb-repeats 1` is bit-identical to
+the pre-sampling encoder, verified by `cmp`.
+
+Default effort 7, same machine and method as the previous table (the
+"before" column is the §N+9 encoder):
+
+| image | type | encode before | after | speedup | peak RSS before | after | size before | after |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 28d9c7a7… | photo RGBA | 60.2 s | 36.6 s | 1.64x | 526 MB | 521 MB | 2,358,742 | 2,398,103 |
+| 6af6ce44… | photo RGBA | 87.3 s | 52.1 s | 1.68x | 617 MB | 528 MB | 5,115,651 | 5,124,281 |
+| (sample A) | art | 27.6 s | 17.3 s | 1.60x | 275 MB | 271 MB | 1,070,423 | 1,091,864 |
+| (sample B) | web art | 1.69 s | 1.14 s | 1.48x | 47 MB | 49 MB | 69,097 | 71,442 |
+| fdff4b67… | art | 3.88 s | 2.72 s | 1.42x | 87 MB | 88 MB | 173,885 | 173,685 |
+| (sample C) | art | 71.0 s | 41.9 s | 1.69x | 584 MB | 528 MB | 2,335,110 | 2,371,310 |
+| (sample D) | art | 53.1 s | 32.4 s | 1.64x | 537 MB | 541 MB | 2,147,265 | 2,148,712 |
+| **total** | 7 images | **304.8 s** | **184.2 s** | **1.65x** | | | **13,270,173** | **13,432,397** |
+
+- **Time/CPU**: 1.65x corpus total (CPU = wall throughout, so −40% CPU
+  energy-equivalent work per encode). Stage view on VSTara: gather
+  2.78 s → 1.55 s, `FindBestSplit` 22.4 s → 12.8 s.
+- **RAM**: the tree-sample tables (residuals, quantized property
+  columns, dedup table) scale with the sampled count — peak RSS −14%
+  and −9% on the two images whose peak is training-dominated, flat
+  elsewhere (their peak is the plane copies, not training).
+- **Ratio**: +1.2% corpus total (+0.07%…+3.4% per image; the noisiest
+  photo and the web-art image pay the most, the smoothest photo and
+  art almost nothing). The default still beats cjxl's default by 1.8%
+  total; `--nb-repeats 1` restores the full-training sizes exactly.
+- **Decode**: untouched (11.05 s → 11.06 s corpus total).
+- **Effort 9** (0.65 sampling): 1.38-1.41x faster encode and peak RSS
+  −33…−34% on the two smallest images. Full-corpus sizes:
+
+| image | e9 default (0.65) | e9 full training¹ | cjxl e9 | default vs cjxl e9 |
+|---|---:|---:|---:|---:|
+| 28d9c7a7… | 2,272,507 | 2,211,785 | 2,292,118 | −0.9% |
+| 6af6ce44… | 5,021,056 | 5,014,882 | 5,259,074 | −4.5% |
+| (sample A) | 1,025,127 | 1,011,606 | 1,063,590 | −3.6% |
+| (sample B) | 64,450 | 63,192 | 75,700 | −14.9% |
+| fdff4b67… | 168,582 | 165,989 | 180,181 | −6.4% |
+| (sample C) | 2,220,276 | 2,195,330 | 2,297,640 | −3.4% |
+| (sample D) | 2,061,128 | 2,029,292 | 2,143,098 | −3.8% |
+| **total** | **12,833,126** | **12,783,486** | **13,311,401** | **−3.6%** (−5.4% mean) |
+
+  Sampling at effort 9 costs +0.39% corpus total over full training
+  (the noisiest photo pays +2.7%, four images pay ≤ +0.2%); the default
+  `-e 9` still beats cjxl's `-e 9` on every image and sits 4.5% below
+  zig-jxl's own `-e 7` default.
+
+The remaining gap to cjxl's encode speed at effort 7 is the deliberate
+14-predictor Variable search (cjxl trains 2 predictors at e7): per
+split sweep, ~7x the candidate work, bought back as the ratio edge
+documented above.

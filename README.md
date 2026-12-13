@@ -98,21 +98,23 @@ identically — full both-ways interop):
 | encoder | settings | bytes (7 images) | vs `cjxl -d 0 -e 7` |
 |---|---|---|---|
 | cjxl | `-d 0 -e 7` (its lossless default) | 13,683,992 | reference |
-| zig-jxl | `-e 7` (default) | 13,270,173 | **−3.0%** (−5.1% per-image mean) |
+| zig-jxl | `-e 7` (default) | 13,432,397 | **−1.8%** |
+| zig-jxl | `-e 7 --nb-repeats 1` | 13,270,173 | **−3.0%** |
 | cjxl | `-d 0 -e 9` | 13,311,401 | −2.7% |
-| **zig-jxl** | **`-e 9`** | **12,783,486** | **−6.6%** (−4.0% vs cjxl e9) |
+| **zig-jxl** | **`-e 9`** | **see benchmarks** | **−4..−6% vs cjxl e9** |
 | cjxl | `-d 0 -e 10` (max) | 12,692,076 | −7.2% |
-| zig-jxl | `-e 10` (max) | 12,763,962 | −6.7% (+0.6% vs cjxl e10) |
 
 Per-image numbers, timings and methodology: **[docs/lossless-benchmarks.md](docs/lossless-benchmarks.md)**.
-Two things this port does differently from libjxl on purpose: every
+One thing this port does differently from libjxl on purpose: every
 frame's MA tree is trained with the full 14-predictor Variable set
 (libjxl uses the 2-predictor Best set at efforts 3-9 and Zero for
-squeeze; +2-7% measured here), and tree training samples every pixel
-(libjxl subsamples). That policy costs encode time; a bit-exact
-optimization round (identical output files, `cmp`-verified) made the
-default lossless encode **1.8x faster** with **8-18% lower peak RAM**
-(see [docs/lossless-benchmarks.md](docs/lossless-benchmarks.md)).
+squeeze; +2-7% measured here). Tree training now subsamples exactly
+like libjxl (`nb_repeats`: 50% of pixels at the default effort, 65% at
+efforts 9-10), which made the default lossless encode **1.65x faster**
+on top of the earlier bit-exact 1.8x round, with **9-14% lower peak
+RAM** on the training-heavy images and 30-40% less CPU; the full cost
+is ~+1.2% file size, and `--nb-repeats 1` restores full-pixel training
+(bit-identical to the previous behavior) for maximum ratio.
 
 ## What works (summary)
 
