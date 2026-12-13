@@ -47,6 +47,9 @@ pub const ResidualToken = struct {
     nbits: u8,
 };
 
+const Vec8f = @Vector(8, f32);
+const Vec8i = @Vector(8, i32);
+
 /// Approximation of log2 with a rational polynomial (port of FastLog2f from
 /// base/fast_math-inl.h, scalar version).
 fn fastLog2f(x: f32) f32 {
@@ -75,10 +78,76 @@ fn fastLog2f(x: f32) f32 {
     return num / den + exp_val;
 }
 
+/// Vector form of `fastLog2f`: the identical rational polynomial evaluated
+/// on 8 f32 lanes. Every lane performs the same IEEE-754 operations as the
+/// scalar version on the same input, so each lane result is bit-identical
+/// to `fastLog2f(x_lane)` (Zig does not enable FP contraction).
+inline fn fastLog2fVec(x: Vec8f) Vec8f {
+    const p2: Vec8f = @splat(7.4245873327820566E-01);
+    const p1: Vec8f = @splat(1.4287160470083755E+00);
+    const p0: Vec8f = @splat(-1.8503833400518310E-06);
+    const q2: Vec8f = @splat(1.7409343003366853E-01);
+    const q1: Vec8f = @splat(1.0096718572241144E+00);
+    const q0: Vec8f = @splat(9.9032814277590719E-01);
+
+    const x_bits: Vec8i = @bitCast(x);
+    const exp_bits = x_bits -% @as(Vec8i, @splat(0x3f2aaaab)); // = 2/3
+    const exp_shifted = exp_bits >> @as(Vec8i, @splat(23));
+    const mantissa: Vec8f = @bitCast(x_bits -% (exp_shifted << @as(Vec8i, @splat(23))));
+    const exp_val: Vec8f = @floatFromInt(exp_shifted);
+    const m = mantissa - @as(Vec8f, @splat(1.0));
+    var num = p2 * m + p1;
+    num = num * m + p0;
+    var den = q2 * m + q1;
+    den = den * m + q0;
+    return num / den + exp_val;
+}
+
 /// Port of `EstimateBits` (enc_ma.cc): entropy of the histogram, taking the
 /// minimum probability into account for symbols with non-zero counts.
 /// Scalar equivalent of the SIMD version (Padded(x) == x for one "lane").
+///
+/// The `fastLog2f` core is evaluated 8 lanes at a time (`fastLog2fVec`,
+/// bit-exact per lane); the final accumulation stays sequential in the
+/// original element order so the f32 rounding matches the scalar reference
+/// bit for bit — split decisions (and hence the bitstream) are unchanged.
 pub fn estimateBits(counts: []const i32, num_symbols: usize) f32 {
+    var total: i32 = 0;
+    for (counts[0..num_symbols]) |c| total +%= c;
+
+    const minprob: f32 = 1.0 / @as(f32, kANSTabSize);
+    const inv_total: f32 = 1.0 / @as(f32, @floatFromInt(total));
+    const total_f: f32 = @floatFromInt(total);
+    var bits_sum: f32 = 0;
+    var s: usize = 0;
+    while (s + 8 <= num_symbols) : (s += 8) {
+        const c8: Vec8i = counts[s..][0..8].*;
+        const cf: Vec8f = @floatFromInt(c8);
+        const probs = cf * @as(Vec8f, @splat(inv_total));
+        const mprobs = @max(probs, @as(Vec8f, @splat(minprob)));
+        var nbps = fastLog2fVec(mprobs);
+        // With a single symbol (count == total) the cost is zero.
+        const is_total = cf == @as(Vec8f, @splat(total_f));
+        nbps = @select(f32, is_total, @as(Vec8f, @splat(0)), nbps);
+        inline for (0..8) |k| {
+            bits_sum -= @as(f32, cf[k]) * @as(f32, nbps[k]);
+        }
+    }
+    while (s < num_symbols) : (s += 1) {
+        const counts_f: f32 = @floatFromInt(counts[s]);
+        const probs = counts_f * inv_total;
+        const mprobs = @max(probs, minprob);
+        var nbps = fastLog2f(mprobs);
+        // With a single symbol (count == total) the cost is zero.
+        if (counts[s] == total) nbps = 0;
+        bits_sum -= counts_f * nbps;
+    }
+    return bits_sum;
+}
+
+/// Scalar reference implementation of `estimateBits`, used by the exactness
+/// test against the 8-lane path.
+fn estimateBitsScalarRef(counts: []const i32, num_symbols: usize) f32 {
     var total: i32 = 0;
     for (counts[0..num_symbols]) |c| total +%= c;
 
@@ -489,7 +558,16 @@ pub const TreeSamples = struct {
         return self.static_property_mapping[prop].items[@intCast(v)];
     }
 
-    /// Port of `AddSample`.
+    /// Port of `AddSample` — fused fast path.
+    ///
+    /// The residual encodings and property quantizations are first computed
+    /// into stack buffers, both dedup-table hashes are folded from those
+    /// stack values (the original per-list fold order), and only a sample
+    /// that is *not* a duplicate is appended to the sample lists. Bit-exact
+    /// with the original append-then-truncate formulation: the hash
+    /// functions fold the same values in the same order, so dedup decisions
+    /// and the stored sample set are identical, while the duplicate path
+    /// performs no list writes at all.
     pub fn addSample(
         self: *TreeSamples,
         pixel: pixel_type_w,
@@ -497,29 +575,121 @@ pub const TreeSamples = struct {
         predictions: []const pixel_type_w,
     ) !void {
         const gpa = self.gpa;
+        const n_preds = self.predictors.items.len;
+        const n_static = self.num_static_props;
+        const n_nonstatic = self.props_to_use.items.len - n_static;
+        std.debug.assert(n_preds <= options.kNumModularEncoderPredictors);
+        std.debug.assert(n_nonstatic <= 64);
+
+        var tok_buf: [options.kNumModularEncoderPredictors]u8 = undefined;
+        var nbits_buf: [options.kNumModularEncoderPredictors]u8 = undefined;
+        var sprops_buf: [kNumStaticProperties]u32 = undefined;
+        var nprops_buf: [64]u8 = undefined;
+
+        const config = hybrid_uint.HybridUintConfig.init(4, 1, 2);
         for (self.predictors.items, 0..) |pred, i| {
             const v: pixel_type = @truncate(pixel - predictions[@intFromEnum(pred)]);
-            const enc = hybrid_uint.HybridUintConfig.init(4, 1, 2).encode(common.packSigned(v));
+            const enc = config.encode(common.packSigned(v));
             if (enc.token >= 256 or enc.nbits >= 256) {
                 return error.SampleTooLarge;
             }
-            try self.residuals.items[i].append(gpa, .{ .tok = @intCast(enc.token), .nbits = @intCast(enc.nbits) });
+            tok_buf[i] = @intCast(enc.token);
+            nbits_buf[i] = @intCast(enc.nbits);
         }
-        for (0..self.num_static_props) |i| {
-            try self.static_props[i].append(gpa, self.quantizeStaticProperty(@intCast(i), properties[i]));
+        for (0..n_static) |i| {
+            sprops_buf[i] = self.quantizeStaticProperty(@intCast(i), properties[i]);
         }
-        var i: usize = self.num_static_props;
-        while (i < self.props_to_use.items.len) : (i += 1) {
-            try self.props.items[i - self.num_static_props].append(gpa, @intCast(self.quantizeProperty(@intCast(i), properties[self.props_to_use.items[i]])));
+        for (0..n_nonstatic) |k| {
+            const i = k + n_static;
+            nprops_buf[k] = @intCast(self.quantizeProperty(@intCast(i), properties[self.props_to_use.items[i]]));
+        }
+
+        // Fold both dedup hashes from the stack values, in the exact fold
+        // order of the original per-list hash1/hash2.
+        const table = self.dedup_table.items;
+        const mask: u64 = table.len - 1;
+        const c1: u64 = 0x1e35a7bd;
+        const c2: u64 = 0x1e35a7bd1e35a7bd;
+        var h1: u64 = c1;
+        for (0..n_preds) |i| {
+            h1 = h1 *% c1 +% tok_buf[i];
+            h1 = h1 *% c1 +% nbits_buf[i];
+        }
+        for (0..n_static) |i| h1 = h1 *% c1 +% sprops_buf[i];
+        for (0..n_nonstatic) |i| h1 = h1 *% c1 +% nprops_buf[i];
+        var h2: u64 = c2;
+        for (0..n_static) |i| h2 = h2 *% c2 ^ sprops_buf[i];
+        for (0..n_nonstatic) |i| h2 = h2 *% c2 ^ nprops_buf[i];
+        for (0..n_preds) |i| {
+            h2 = h2 *% c2 ^ tok_buf[i];
+            h2 = h2 *% c2 ^ nbits_buf[i];
+        }
+        const pos1: usize = @intCast((h1 >> 16) & mask);
+        const pos2: usize = @intCast((h2 >> 16) & mask);
+
+        const entry1 = table[pos1];
+        if (entry1 != kDedupEntryUnused and
+            self.isSameSampleBuf(tok_buf[0..n_preds], nbits_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry1))
+        {
+            self.sample_counts.items[entry1] += 1;
+            if (self.sample_counts.items[entry1] == std.math.maxInt(u16)) {
+                table[pos1] = kDedupEntryUnused;
+            }
+            self.num_samples += 1;
+            return;
+        }
+        const entry2 = table[pos2];
+        if (entry2 != kDedupEntryUnused and
+            self.isSameSampleBuf(tok_buf[0..n_preds], nbits_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry2))
+        {
+            self.sample_counts.items[entry2] += 1;
+            if (self.sample_counts.items[entry2] == std.math.maxInt(u16)) {
+                table[pos2] = kDedupEntryUnused;
+            }
+            self.num_samples += 1;
+            return;
+        }
+
+        // New distinct sample: place it in the table, then append.
+        if (entry1 == kDedupEntryUnused) {
+            table[pos1] = @intCast(self.sample_counts.items.len);
+        } else if (entry2 == kDedupEntryUnused) {
+            table[pos2] = @intCast(self.sample_counts.items.len);
+        }
+        for (0..n_preds) |i| {
+            try self.residuals.items[i].append(gpa, .{ .tok = tok_buf[i], .nbits = nbits_buf[i] });
+        }
+        for (0..n_static) |i| {
+            try self.static_props[i].append(gpa, sprops_buf[i]);
+        }
+        for (0..n_nonstatic) |i| {
+            try self.props.items[i].append(gpa, nprops_buf[i]);
         }
         try self.sample_counts.append(gpa, 1);
         self.num_samples += 1;
-        if (self.addToTableAndMerge(self.sample_counts.items.len - 1)) {
-            for (self.residuals.items) |*r| r.items.len -= 1;
-            for (0..self.num_static_props) |j| self.static_props[j].items.len -= 1;
-            for (self.props.items) |*p| p.items.len -= 1;
-            self.sample_counts.items.len -= 1;
+    }
+
+    /// Compares a candidate sample held in stack buffers against the stored
+    /// sample `b` (same field order as `isSameSample`).
+    fn isSameSampleBuf(
+        self: *const TreeSamples,
+        toks: []const u8,
+        nbits: []const u8,
+        sprops: []const u32,
+        nprops: []const u8,
+        b: usize,
+    ) bool {
+        for (self.residuals.items, 0..) |r, i| {
+            if (toks[i] != r.items[b].tok) return false;
+            if (nbits[i] != r.items[b].nbits) return false;
         }
+        for (0..self.num_static_props) |i| {
+            if (sprops[i] != self.static_props[i].items[b]) return false;
+        }
+        for (self.props.items, 0..) |p, i| {
+            if (nprops[i] != p.items[b]) return false;
+        }
+        return true;
     }
 
     /// Port of `Swap`.
@@ -849,21 +1019,23 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
     }
 }
 
-/// Port of `CollectExtraBitsIncrease<S>`.
+/// Port of `CollectExtraBitsIncrease<S>` — slice-based fast form: the
+/// multiplicity and property columns are passed as plain slices so the
+/// per-sample pass walks contiguous arrays.
 fn collectExtraBitsIncreaseStatic(
-    tree_samples: *const TreeSamples,
+    sample_counts: []const u16,
+    static_prop_vals: []const u32,
     rtokens: []const ResidualToken,
     count_increase: []i32,
     extra_bits_increase: []usize,
     begin: usize,
     end: usize,
-    prop_idx: usize,
     max_symbols: usize,
 ) void {
     for (begin..end) |idx| {
         const rt = rtokens[idx];
-        const cnt = tree_samples.count(idx);
-        const p = tree_samples.propertyStatic(prop_idx, idx);
+        const cnt = sample_counts[idx];
+        const p = static_prop_vals[idx];
         const sym: usize = rt.tok;
         const ebi: usize = @as(usize, rt.nbits) * cnt;
         count_increase[p * max_symbols + sym] += @intCast(cnt);
@@ -872,24 +1044,46 @@ fn collectExtraBitsIncreaseStatic(
 }
 
 fn collectExtraBitsIncreaseNonStatic(
-    tree_samples: *const TreeSamples,
+    sample_counts: []const u16,
+    nonstatic_prop_vals: []const u8,
     rtokens: []const ResidualToken,
     count_increase: []i32,
     extra_bits_increase: []usize,
     begin: usize,
     end: usize,
-    prop_idx: usize,
     max_symbols: usize,
 ) void {
     for (begin..end) |idx| {
         const rt = rtokens[idx];
-        const cnt = tree_samples.count(idx);
-        const p = tree_samples.propertyNonStatic(prop_idx, idx);
+        const cnt = sample_counts[idx];
+        const p = nonstatic_prop_vals[idx];
         const sym: usize = rt.tok;
         const ebi: usize = @as(usize, rt.nbits) * cnt;
         count_increase[p * max_symbols + sym] += @intCast(cnt);
         extra_bits_increase[p] += ebi;
     }
+}
+
+/// Optional split-phase statistics (printed when `timing` is on): node count
+/// and the sweep-loop volume of FindBestSplit, the dominant cost of a
+/// learned-tree encode.
+pub var timing: bool = false;
+var stat_nodes: usize = 0;
+var stat_sweep_steps: usize = 0;
+var stat_estimate_calls: usize = 0;
+var stat_symbol_steps: usize = 0;
+var stat_sample_passes: usize = 0;
+var stat_fill_iters: usize = 0;
+
+fn printSplitStats() void {
+    if (!timing) return;
+    std.debug.print("[timing] split: nodes={d} sweep_steps={d} estimate_bits_calls={d} symbol_steps={d} sample_passes={d} fill_iters={d}\n", .{ stat_nodes, stat_sweep_steps, stat_estimate_calls, stat_symbol_steps, stat_sample_passes, stat_fill_iters });
+    stat_nodes = 0;
+    stat_sweep_steps = 0;
+    stat_estimate_calls = 0;
+    stat_symbol_steps = 0;
+    stat_sample_passes = 0;
+    stat_fill_iters = 0;
 }
 
 /// Port of `FindBestSplit` — greedy tree construction over the collected samples.
@@ -920,7 +1114,47 @@ pub fn findBestSplit(
     const num_predictors = tree_samples.numPredictors();
     const num_properties = tree_samples.numProperties();
 
+    // Scratch buffers reused across all nodes of the greedy construction.
+    // The algorithm re-zeroes every entry it depends on at exactly the same
+    // points as the original per-node allocations did (count_increase /
+    // extra_bits_increase are fully consumed — every used row plus the
+    // last_used row is zeroed during the sweep — so they re-enter each
+    // property pass all-zero, as a fresh allocation would be), which keeps
+    // every split decision bit-identical while removing one allocation and
+    // memset storm per tree node.
+    const CostInfo = struct {
+        cost: f32 = std.math.floatMax(f32),
+        extra_cost: f32 = 0,
+        pred: Predictor = .zero,
+
+        fn total(self: *const @This()) f32 {
+            return self.cost + self.extra_cost;
+        }
+    };
+    var counts_buf: std.ArrayList(i32) = .empty;
+    defer counts_buf.deinit(gpa);
+    var tot_extra_buf: std.ArrayList(usize) = .empty;
+    defer tot_extra_buf.deinit(gpa);
+    var prop_value_used_count: std.ArrayList(i32) = .empty;
+    defer prop_value_used_count.deinit(gpa);
+    var count_increase: std.ArrayList(i32) = .empty;
+    defer count_increase.deinit(gpa);
+    var extra_bits_increase: std.ArrayList(usize) = .empty;
+    defer extra_bits_increase.deinit(gpa);
+    var costs_l: std.ArrayList(CostInfo) = .empty;
+    defer costs_l.deinit(gpa);
+    var costs_r: std.ArrayList(CostInfo) = .empty;
+    defer costs_r.deinit(gpa);
+    var counts_above_buf: std.ArrayList(i32) = .empty;
+    defer counts_above_buf.deinit(gpa);
+    var counts_below_buf: std.ArrayList(i32) = .empty;
+    defer counts_below_buf.deinit(gpa);
+    // The per-sample multiplicity / property columns, hoisted out of the
+    // per-node passes (single indirection instead of double).
+    const sample_counts = tree_samples.sample_counts.items;
+
     while (nodes.items.len > 0) {
+        if (timing) stat_nodes += 1;
         const node_info = nodes.pop().?;
         const pos = node_info.pos;
         const begin = node_info.begin;
@@ -950,30 +1184,34 @@ pub fn findBestSplit(
         // Maximum number of tokens in the range.
         var max_symbols: usize = 0;
         for (0..num_predictors) |pred| {
-            for (begin..end) |i| {
-                const tok = tree_samples.token(pred, i);
-                max_symbols = if (max_symbols > tok + 1) max_symbols else tok + 1;
+            const rtok = tree_samples.rTokens(pred);
+            for (rtok[begin..end]) |rt| {
+                const tok: usize = @as(usize, rt.tok) + 1;
+                if (tok > max_symbols) max_symbols = tok;
             }
         }
 
-        const counts = try gpa.alloc(i32, max_symbols * num_predictors);
-        defer gpa.free(counts);
-        @memset(counts, 0);
-        const tot_extra_bits = try gpa.alloc(usize, num_predictors);
-        defer gpa.free(tot_extra_bits);
-        @memset(tot_extra_bits, 0);
+        try counts_buf.resize(gpa, max_symbols * num_predictors);
+        @memset(counts_buf.items, 0);
+        const counts = counts_buf.items;
+        try tot_extra_buf.resize(gpa, num_predictors);
+        @memset(tot_extra_buf.items, 0);
+        const tot_extra_bits = tot_extra_buf.items;
         for (0..num_predictors) |pred| {
             var extra_bits: usize = 0;
-            const rtokens = tree_samples.rTokens(pred);
-            for (begin..end) |i| {
-                const rt = rtokens[i];
-                const cnt = tree_samples.count(i);
+            const rtok = tree_samples.rTokens(pred);
+            for (rtok[begin..end], begin..end) |rt, i| {
+                const cnt = sample_counts[i];
                 const eb = @as(usize, rt.nbits) * cnt;
                 counts[pred * max_symbols + rt.tok] += @intCast(cnt);
                 extra_bits += eb;
             }
             tot_extra_bits[pred] = extra_bits;
         }
+        if (timing) stat_sample_passes += (end - begin) * num_predictors * 2;
+        // Per-predictor token columns, hoisted once per node.
+        var rtoks: [options.kNumModularEncoderPredictors][]const ResidualToken = undefined;
+        for (0..num_predictors) |pred| rtoks[pred] = tree_samples.rTokens(pred);
 
         var base_bits: f32 = undefined;
         {
@@ -1022,46 +1260,13 @@ pub fn findBestSplit(
         }
 
         if (best != &forced_split) {
-            var prop_value_used_count: std.ArrayList(i32) = .empty;
-            defer prop_value_used_count.deinit(gpa);
-            var count_increase: std.ArrayList(i32) = .empty;
-            defer count_increase.deinit(gpa);
-            var extra_bits_increase: std.ArrayList(usize) = .empty;
-            defer extra_bits_increase.deinit(gpa);
-
-            const CostInfo = struct {
-                cost: f32 = std.math.floatMax(f32),
-                extra_cost: f32 = 0,
-                pred: Predictor = .zero,
-
-                fn total(self: *const @This()) f32 {
-                    return self.cost + self.extra_cost;
-                }
-            };
-            var costs_l: std.ArrayList(CostInfo) = .empty;
-            defer costs_l.deinit(gpa);
-            var costs_r: std.ArrayList(CostInfo) = .empty;
-            defer costs_r.deinit(gpa);
-
-            const counts_above = try gpa.alloc(i32, max_symbols);
-            defer gpa.free(counts_above);
-            const counts_below = try gpa.alloc(i32, max_symbols);
-            defer gpa.free(counts_below);
-
-            // The lower the threshold, the noisier the estimate;
-            // do not rush to change the predictor.
             const change_pred_penalty: f32 = 800.0 / (100.0 + threshold);
             for (0..num_properties) |prop| {
                 if (!(base_bits > threshold)) break;
                 costs_l.clearRetainingCapacity();
                 costs_r.clearRetainingCapacity();
                 const prop_size = tree_samples.numPropertyValues(prop);
-                if (extra_bits_increase.items.len < prop_size) {
-                    try count_increase.resize(gpa, prop_size * max_symbols);
-                    @memset(count_increase.items, 0);
-                    try extra_bits_increase.resize(gpa, prop_size);
-                    @memset(extra_bits_increase.items, 0);
-                }
+
                 prop_value_used_count.clearRetainingCapacity();
                 try prop_value_used_count.resize(gpa, prop_size);
                 @memset(prop_value_used_count.items, 0);
@@ -1070,35 +1275,63 @@ pub fn findBestSplit(
                 var last_used: usize = 0;
 
                 if (prop < tree_samples.numStaticProps()) {
-                    for (begin..end) |i| {
-                        const p = tree_samples.propertyStatic(prop, i);
+                    const prop_vals = tree_samples.static_props[prop].items;
+                    for (prop_vals[begin..end]) |p| {
                         prop_value_used_count.items[p] += 1;
                         last_used = @max(last_used, p);
                         first_used = @min(first_used, p);
                     }
                 } else {
                     const prop_idx = prop - tree_samples.numStaticProps();
-                    for (begin..end) |i| {
-                        const p = tree_samples.propertyNonStatic(prop_idx, i);
+                    const prop_vals = tree_samples.props.items[prop_idx].items;
+                    for (prop_vals[begin..end]) |p| {
                         prop_value_used_count.items[p] += 1;
                         last_used = @max(last_used, p);
                         first_used = @min(first_used, p);
                     }
                 }
+                // A single-distinct-value skip (fu == lu: fill + sweep do
+                // no observable work) was measured here and *regressed* the
+                // phase by ~20% — the extra back-edge defeats the
+                // straight-line codegen of the property loop — so the
+                // original control flow is kept.
+
+                // Same grow-and-zero semantics as per-node fresh
+                // allocations; both buffers re-enter each pass all-zero
+                // (used rows are zeroed during the sweep and the
+                // last_used row right after it).
+                if (extra_bits_increase.items.len < prop_size or
+                    count_increase.items.len < prop_size * max_symbols)
+                {
+                    try count_increase.resize(gpa, prop_size * max_symbols);
+                    @memset(count_increase.items, 0);
+                    try extra_bits_increase.resize(gpa, prop_size);
+                    @memset(extra_bits_increase.items, 0);
+                }
+
                 try costs_l.resize(gpa, last_used - first_used);
                 @memset(costs_l.items, CostInfo{});
                 try costs_r.resize(gpa, last_used - first_used);
                 @memset(costs_r.items, CostInfo{});
 
+                try counts_above_buf.resize(gpa, max_symbols);
+                try counts_below_buf.resize(gpa, max_symbols);
+                const counts_above = counts_above_buf.items;
+                const counts_below = counts_below_buf.items;
+
                 // For all predictors — the cost of each side of the split.
+                // (A fused all-predictors fill was tried here and measured
+                // slower: the 14 per-value scatter regions no longer fit
+                // L1/L2, so the per-predictor streaming fill wins.)
                 for (0..num_predictors) |pred| {
-                    const rtokens = tree_samples.rTokens(pred);
+                    if (timing) stat_fill_iters += end - begin;
                     if (prop < tree_samples.numStaticProps()) {
-                        collectExtraBitsIncreaseStatic(tree_samples, rtokens, count_increase.items, extra_bits_increase.items, begin, end, prop, max_symbols);
+                        collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
                     } else {
-                        collectExtraBitsIncreaseNonStatic(tree_samples, rtokens, count_increase.items, extra_bits_increase.items, begin, end, prop - tree_samples.numStaticProps(), max_symbols);
+                        const prop_idx = prop - tree_samples.numStaticProps();
+                        collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
                     }
-                    @memcpy(counts_above, counts[pred * max_symbols .. pred * max_symbols + max_symbols]);
+                    @memcpy(counts_above, counts[pred * max_symbols ..][0..max_symbols]);
                     @memset(counts_below, 0);
                     var extra_bits_below: usize = 0;
                     // last_used is excluded: neither side is empty.
@@ -1107,10 +1340,28 @@ pub fn findBestSplit(
                         if (prop_value_used_count.items[i] == 0) continue;
                         extra_bits_below += extra_bits_increase.items[i];
                         extra_bits_increase.items[i] = 0;
-                        for (0..max_symbols) |sym| {
-                            counts_above[sym] -= count_increase.items[i * max_symbols + sym];
-                            counts_below[sym] += count_increase.items[i * max_symbols + sym];
-                            count_increase.items[i * max_symbols + sym] = 0;
+                        const row = count_increase.items[i * max_symbols ..][0..max_symbols];
+                        // 8-wide incremental update: above -= row, below +=
+                        // row, row = 0. Integer SIMD is exact, so the
+                        // resulting histograms match the scalar reference.
+                        var sym: usize = 0;
+                        while (sym + 8 <= max_symbols) : (sym += 8) {
+                            const inc: Vec8i = row[sym..][0..8].*;
+                            const ab: Vec8i = counts_above[sym..][0..8].*;
+                            const bl: Vec8i = counts_below[sym..][0..8].*;
+                            counts_above[sym..][0..8].* = ab -% inc;
+                            counts_below[sym..][0..8].* = bl +% inc;
+                            row[sym..][0..8].* = @as(Vec8i, @splat(0));
+                        }
+                        while (sym < max_symbols) : (sym += 1) {
+                            counts_above[sym] -= row[sym];
+                            counts_below[sym] += row[sym];
+                            row[sym] = 0;
+                        }
+                        if (timing) {
+                            stat_sweep_steps += 1;
+                            stat_estimate_calls += 2;
+                            stat_symbol_steps += 2 * max_symbols;
                         }
                         const rcost = estimateBits(counts_above, max_symbols) +
                             @as(f32, @floatFromInt(tot_extra_bits[pred] - extra_bits_below));
@@ -1171,12 +1422,11 @@ pub fn findBestSplit(
                         best_ref.rpred = costs_r.items[i - first_used].pred;
                     }
                 }
-                // Cleanup for last_used.
-                if (last_used < extra_bits_increase.items.len) {
-                    extra_bits_increase.items[last_used] = 0;
-                    for (0..max_symbols) |sym| {
-                        count_increase.items[last_used * max_symbols + sym] = 0;
-                    }
+                // Cleanup for last_used (the row the fill wrote but the
+                // sweep never consumed).
+                extra_bits_increase.items[last_used] = 0;
+                for (0..max_symbols) |sym| {
+                    count_increase.items[last_used * max_symbols + sym] = 0;
                 }
             }
 
@@ -1235,6 +1485,7 @@ pub fn computeBestTree(
     fast_decode_multiplier: f32,
     tree: *Tree,
 ) !void {
+    defer printSplitStats();
     tree.clearRetainingCapacity();
     try tree.append(gpa, .{});
     tree.items[0].property = -1;
@@ -1389,6 +1640,26 @@ test "estimateBits: zero entropy for a single symbol" {
     const counts = [_]i32{ 0, 0, 100, 0 };
     const b = estimateBits(&counts, counts.len);
     try testing.expectEqual(@as(f32, 0), b);
+}
+
+test "estimateBits: 8-lane path is bit-exact vs the scalar reference" {
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rand = prng.random();
+    var counts: [67]i32 = undefined;
+    for (0..256) |_| {
+        @memset(&counts, 0);
+        const n_sym = rand.intRangeAtMost(usize, 1, counts.len);
+        for (0..n_sym) |i| {
+            counts[i] = @intCast(rand.intRangeLessThan(u32, 0, 1 << 12));
+        }
+        if (rand.boolean()) {
+            counts[rand.intRangeLessThan(usize, 0, n_sym)] = 1 << 20;
+        }
+        try testing.expectEqual(
+            estimateBitsScalarRef(&counts, n_sym),
+            estimateBits(&counts, n_sym),
+        );
+    }
 }
 
 test "estimateBits: uniform distribution ~ log2(num_symbols)" {

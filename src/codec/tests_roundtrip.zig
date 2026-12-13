@@ -41,7 +41,7 @@ fn fillNoise(pb: *PixelBuffer, seed: u64) void {
     }
 }
 
-fn roundtrip(allocator: Allocator, pb: *const PixelBuffer, group_size_shift: u32) !void {
+fn roundtrip(allocator: Allocator, pb: *PixelBuffer, group_size_shift: u32) !void {
     var w = BitWriter.init(allocator);
     defer w.deinit();
     try encoder.encode(allocator, pb, .{ .group_size_shift = group_size_shift }, &w);
@@ -133,7 +133,7 @@ fn fillFewColors(pb: *PixelBuffer, seed: u64) void {
     }
 }
 
-fn roundtripOpts(allocator: Allocator, pb: *const PixelBuffer, opts: encoder.EncodeOptions) !void {
+fn roundtripOpts(allocator: Allocator, pb: *PixelBuffer, opts: encoder.EncodeOptions) !void {
     var w = BitWriter.init(allocator);
     defer w.deinit();
     try encoder.encode(allocator, pb, opts, &w);

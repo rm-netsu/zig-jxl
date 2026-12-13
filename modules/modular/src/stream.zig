@@ -337,6 +337,11 @@ pub const AnsMaReader = struct {
     ans: dec_ans.ANSSymbolReader,
     context_map: []const u8,
     property_degenerate: bool,
+    /// Whether the stream's entropy code carries LZ77 (kRLE/kLZ77): the
+    /// per-token read dispatches to the comptime-`false` instantiation
+    /// when unset, removing the copy-length/window checks from the hot
+    /// loop (semantically identical — the code never emits LZ77 symbols).
+    uses_lz77: bool,
 
     pub fn create(
         allocator: Allocator,
@@ -350,11 +355,14 @@ pub const AnsMaReader = struct {
         if (context_map.len > 0 and code.degenerate_symbols.len > context_map[0]) {
             property_degenerate = code.degenerate_symbols[context_map[0]] > 0;
         }
-        return .{ .ans = ans, .context_map = context_map, .property_degenerate = property_degenerate };
+        return .{ .ans = ans, .context_map = context_map, .property_degenerate = property_degenerate, .uses_lz77 = code.lz77.enabled };
     }
 
     pub fn readHybridUint(self: *AnsMaReader, ctx: usize, br: *BitReader) u32 {
-        return self.ans.readHybridUint(ctx, br, self.context_map);
+        if (self.uses_lz77) {
+            return self.ans.readHybridUint(ctx, br, self.context_map);
+        }
+        return self.ans.readHybridUintInlined(false, ctx, br, self.context_map);
     }
 
     pub fn checkFinalState(self: *const AnsMaReader) bool {
@@ -404,11 +412,23 @@ pub fn encodeChannelMAANS(
         const row = ch.row(y);
         context_predict.precomputeReferences(ch, y, image, channel_index, &references);
         context_predict.initPropsRow(properties, &static_props, @intCast(y));
+        // Interior no-edge-cases fast path (identical outputs for
+        // x > 1, x + 2 < w, y > 1; requires no reference-channel
+        // properties in the tree).
+        const nec_ok = references.w == 0 and y > 1 and ch.w > 4;
         for (0..ch.w) |x| {
-            const res = if (use_wp)
-                context_predict.predictTreeWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state)
-            else
-                context_predict.predictTreeNoWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+            var res: context_predict.PredictionResult = undefined;
+            if (nec_ok and x > 1 and x + 2 < ch.w) {
+                if (use_wp) {
+                    res = context_predict.predictTreeWPNEC(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state);
+                } else {
+                    res = context_predict.predictTreeNoWPNEC(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+                }
+            } else if (use_wp) {
+                res = context_predict.predictTreeWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state);
+            } else {
+                res = context_predict.predictTreeNoWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+            }
             const residual: pixel_type_w = row[x] - res.guess;
             const val = common.packSigned(@truncate(@divTrunc(residual, @as(pixel_type_w, res.multiplier))));
             try tokens.append(allocator, .{ .context = @intCast(res.context), .value = val });
@@ -455,11 +475,24 @@ pub fn decodeChannelMAANS(
         const row = ch.row(y);
         context_predict.precomputeReferences(ch, y, image, channel_index, &references);
         context_predict.initPropsRow(properties, &static_props, @intCast(y));
+        // Interior no-edge-cases fast path (identical outputs for
+        // x > 1, x + 2 < w, y > 1; requires no reference-channel
+        // properties in the tree — foreign cjxl trees keep the general
+        // path when they use reference properties).
+        const nec_ok = references.w == 0 and y > 1 and ch.w > 4;
         for (0..ch.w) |x| {
-            const res = if (use_wp)
-                context_predict.predictTreeWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state)
-            else
-                context_predict.predictTreeNoWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+            var res: context_predict.PredictionResult = undefined;
+            if (nec_ok and x > 1 and x + 2 < ch.w) {
+                if (use_wp) {
+                    res = context_predict.predictTreeWPNEC(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state);
+                } else {
+                    res = context_predict.predictTreeNoWPNEC(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+                }
+            } else if (use_wp) {
+                res = context_predict.predictTreeWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references, &wp_state);
+            } else {
+                res = context_predict.predictTreeNoWP(properties, ch.w, &ch.plane, x, y, &tree_lookup, &references);
+            }
             const v = reader.readHybridUint(@intCast(res.context), br);
             const val: pixel_type_w = common.unpackSigned(v);
             const made: pixel_type = @truncate(val *% @as(pixel_type_w, res.multiplier) +% res.guess);
@@ -638,6 +671,8 @@ pub fn decodeStream(args: DecodeStreamArgs) !void {
 // ---------------------------------------------------------------------------
 
 /// Tokenizes every decodable channel of the stream image with `tree`.
+/// The final token count is known (one per pixel), so the token list is
+/// pre-grown once instead of doubling through ~T appends.
 pub fn encodeStreamTokens(
     allocator: Allocator,
     image: *const Image,
@@ -649,6 +684,14 @@ pub fn encodeStreamTokens(
 ) !void {
     if (image.channels.items.len == 0) return;
     const nb_channels = numStreamChannels(image, max_chan_size);
+    var total: usize = 0;
+    for (0..nb_channels) |c| {
+        const ch = &image.channels.items[c];
+        if (c >= image.nb_meta_channels and (ch.w > max_chan_size or ch.h > max_chan_size)) break;
+        if (ch.w == 0 or ch.h == 0) continue;
+        total += ch.w * ch.h;
+    }
+    try tokens.ensureUnusedCapacity(allocator, total);
     for (0..nb_channels) |c| {
         const ch = &image.channels.items[c];
         if (c >= image.nb_meta_channels and (ch.w > max_chan_size or ch.h > max_chan_size)) break;
@@ -660,6 +703,28 @@ pub fn encodeStreamTokens(
 // ---------------------------------------------------------------------------
 // Tree training (libjxl LearnTree / GatherTreeData)
 // ---------------------------------------------------------------------------
+
+/// Sub-stage timing, enabled by the CLI `--timing` flag via the codec
+/// layer (the module cannot import it). Development aid; off by default.
+pub var timing: bool = false;
+
+fn timingNowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn timingStageStart() ?u64 {
+    if (!timing) return null;
+    return timingNowNs();
+}
+
+fn timingStageEnd(name: []const u8, t0: ?u64) void {
+    if (t0 == null) return;
+    const dt_ms = (timingNowNs() - t0.?) / std.time.ns_per_ms;
+    std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
+}
+
 
 pub const TrainStream = struct {
     image: *const Image,
@@ -706,10 +771,13 @@ pub fn trainTree(
     var diff_samples: std.ArrayList(pixel_type) = .empty;
     defer diff_samples.deinit(allocator);
 
+    const t_collect = timingStageStart();
     for (streams) |s| {
         try ma_encode.collectPixelSamples(allocator, s.image, opts, @intCast(s.group_id), &group_pixel_count, &channel_pixel_count, &pixel_samples, &diff_samples);
     }
+    timingStageEnd("train:collect_samples", t_collect);
 
+    const t_quant = timingStageStart();
     const range = [2][2]u32{ .{ 0, max_c }, .{ 0, @intCast(streams.len) } };
     try ts.preQuantizeProperties(
         range,
@@ -720,9 +788,11 @@ pub fn trainTree(
         diff_samples.items,
         opts.max_property_values,
     );
+    timingStageEnd("train:prequantize", t_quant);
 
     var total_pixels: usize = 0;
 
+    const t_gather = timingStageStart();
     for (streams) |s| {
         const image = s.image;
         if (image.channels.items.len == 0) continue;
@@ -734,6 +804,7 @@ pub fn trainTree(
             try gatherTreeData(allocator, image, c, s.group_id, opts, &ts, s.wp_header, &total_pixels);
         }
     }
+    timingStageEnd("train:gather_tree_data", t_gather);
 
     var tree = ma.Tree.empty;
     errdefer tree.deinit(allocator);
@@ -744,6 +815,8 @@ pub fn trainTree(
     // All pixels are sampled: pixel_fraction == 1.
     const required_cost: f32 = 1.0 * 0.9 + 0.1;
     ts.allSamplesDone();
+    ma_encode.timing = timing;
+    const t_split = timingStageStart();
     try ma_encode.computeBestTree(
         allocator,
         &ts,
@@ -753,6 +826,7 @@ pub fn trainTree(
         opts.fast_decode_multiplier,
         &tree,
     );
+    timingStageEnd("train:compute_best_tree", t_split);
     return tree;
 }
 
@@ -781,14 +855,26 @@ fn gatherTreeData(
 
     try ts.prepareForSamples(ch.w * ch.h + 64);
 
-    for (0..ch.h) |y| {
+    var y: usize = 0;
+    while (y < ch.h) : (y += 1) {
+        const row = ch.row(y);
         context_predict.precomputeReferences(ch, y, image, channel_index, &references);
         context_predict.initPropsRow(properties, &static_props, @intCast(y));
+        // Interior pixels take the no-edge-cases path: for x>1, x+2<w, y>1
+        // the edge fallbacks never trigger and the property slots the tree
+        // reads (props_to_use entries, all < kNumNonrefProperties) receive
+        // exactly the same values, so the gathered samples are identical.
+        const nec_ok = y > 1 and ch.w > 4;
         for (0..ch.w) |x| {
-            context_predict.predictLearnAll(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
+            if (nec_ok and x > 1 and x + 2 < ch.w) {
+                context_predict.predictLearnAllNEC(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
+            } else {
+                context_predict.predictLearnAll(properties, ch.w, &ch.plane, x, y, &references, &wp_learn, &predictions);
+            }
+            const val: pixel_type = row[x];
             total_pixels.* += 1;
-            try ts.addSample(ch.row(y)[x], properties, &predictions);
-            wp_learn.updateErrors(ch.row(y)[x], x, y, ch.w);
+            try ts.addSample(val, properties, &predictions);
+            wp_learn.updateErrors(val, x, y, ch.w);
         }
     }
 }

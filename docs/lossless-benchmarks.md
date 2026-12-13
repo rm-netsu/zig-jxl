@@ -127,3 +127,46 @@ global tree. zig-jxl always takes the classic path, so:
   (measured zig-jxl e8: (sample B) 64,768 and fdff4b67… 169,819 —
   2-6% below e7 at 4x e7's time) and are omitted from the table for
   space.
+
+## Encode performance: the bit-exact optimization round
+
+The whole lossless encoder path was optimized for wall/CPU time and peak
+RAM with a strict **bit-exactness** requirement: every change produces
+the identical output file, verified by `cmp` against the pre-optimization
+binary on the full corpus (encode and decode, all 7 images) and at
+efforts 9/10; `-R 1`, `-p`, `--group-size-shift 2` and efforts 1-9
+re-verified lossless by pixel comparison. Compression results in the
+tables above are unchanged.
+
+Timings on this machine (2-core VM, single-threaded ReleaseFast; the
+historical timing table above was taken on a different, slightly slower
+host — compare rows within a table, not across tables):
+
+| image | type | encode before | after | speedup | peak RSS before | after |
+|---|---|---:|---:|---:|---:|---:|
+| 28d9c7a7… | photo RGBA | 112.2 s | 61.2 s | 1.83x | 589 MB | 520 MB |
+| 6af6ce44… | photo RGBA | 163.9 s | 88.8 s | 1.85x | 679 MB | 628 MB |
+| (sample A) | art | 50.5 s | 27.6 s | 1.83x | 330 MB | 271 MB |
+| (sample B) | web art | 2.90 s | 1.66 s | 1.75x | 55 MB | 48 MB |
+| fdff4b67… | art | 6.64 s | 3.80 s | 1.75x | 98 MB | 87 MB |
+| (sample C) | art | 130.3 s | 70.6 s | 1.85x | 680 MB | 585 MB |
+| (sample D) | art | 98.1 s | 53.6 s | 1.83x | 619 MB | 540 MB |
+| **total** | | **564.6 s** | **306.7 s** | **1.84x** | | |
+
+Decode is unchanged (~2.0-2.7 s per multi-megapixel image, equal to the
+baseline within noise): the lossless pipeline is encoder-dominated, and
+the encoder's ratio advantage comes from the full 14-predictor Variable
+tree trained over every pixel — the optimization round makes that policy
+1.8x cheaper instead of trading it away.
+
+What changed (all in `CHANGES.md` §N+9): fused single-pass tree-sample
+gathering with dedup-before-append; `FindBestSplit` scratch buffers
+hoisted out of the node loop; exact 8-lane `estimateBits`/`FastLog2f`
+(the f32 accumulation order is preserved, so split decisions are
+bit-identical); a comptime LUT for the `EstimateCost` context scan; an
+interior no-edge-cases fast path for training/tokenization/decoding;
+exact token-list capacity reservation; the input pixel buffer and the
+group-covered full-image planes freed as soon as they are dead.
+Two "obvious" wins were measured and rejected as regressions (a fused
+all-predictor histogram fill and a single-valued-property skip) — the
+code comments at the call sites explain why.

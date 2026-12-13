@@ -1061,18 +1061,29 @@ const FrameDecoder = struct {
         errdefer pb.deinit();
         const nch = pb.numChannels();
         const max_value = pb.maxValue();
+        // Row-hoisted interleave: the per-sample channel row() slices and
+        // the destination stride are computed once per row instead of per
+        // sample (same values, same range checks, same output).
+        var chan_rows: [4][]const i32 = undefined;
         for (0..self.ysize) |y| {
-            for (0..self.xsize) |x| {
-                for (0..nch) |c| {
-                    const v = self.full_image.channels.items[c].row(y)[x];
-                    if (v < 0 or v > max_value) {
-                        if (bounds_relax_pixels) {
-                            pb.set(x, y, c, @intCast(std.math.clamp(v, 0, @as(i64, max_value))));
-                            continue;
-                        }
-                        return error.BadPixelRange;
+            for (0..nch) |c| {
+                chan_rows[c] = self.full_image.channels.items[c].row(y);
+            }
+            const dst_row = pb.data[y * pb.xsize * nch ..][0 .. pb.xsize * nch];
+            if (bounds_relax_pixels) {
+                for (0..self.xsize) |x| {
+                    for (0..nch) |c| {
+                        const v = chan_rows[c][x];
+                        dst_row[x * nch + c] = @intCast(std.math.clamp(v, 0, @as(i64, max_value)));
                     }
-                    pb.set(x, y, c, @intCast(v));
+                }
+            } else {
+                for (0..self.xsize) |x| {
+                    for (0..nch) |c| {
+                        const v = chan_rows[c][x];
+                        if (v < 0 or v > max_value) return error.BadPixelRange;
+                        dst_row[x * nch + c] = @intCast(v);
+                    }
                 }
             }
         }

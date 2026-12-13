@@ -441,6 +441,7 @@ fn encodeCommand(
         .effort = effort,
         .patches = patches,
         .group_order = group_order,
+        .free_input_pixels = true,
         .distance = distance,
         .epf_iters = epf_iters,
         .photon_noise_iso = photon_noise_iso,
@@ -623,10 +624,12 @@ fn encodeCommand(
 }
 
 /// Encodes integer pixels with either the lossless modular or the lossy
-/// VarDCT path (cjxl `-d D`).
+/// VarDCT path (cjxl `-d D`). Takes ownership of the buffer's allocation
+/// for the lossless path (freed as soon as the encoder has its own
+/// planes); the lossy path only reads.
 fn encodeIntPixels(
     allocator: std.mem.Allocator,
-    pb: *const jxl.codec.pixel.PixelBuffer,
+    pb: *jxl.codec.pixel.PixelBuffer,
     encode_opts: jxl.codec.encoder.EncodeOptions,
     distance: f32,
     writer: *jxl.base.BitWriter,

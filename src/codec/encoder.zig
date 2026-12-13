@@ -146,6 +146,13 @@ pub const EncodeOptions = struct {
     /// the center-first section permutation so decoders can start at the
     /// image center.
     group_order: bool = false,
+    /// Transfer the ownership of the integer input buffer's pixel data
+    /// to the encoder: `encode` frees it (and empties the slice, so a
+    /// later `deinit` is safe) as soon as the encoder owns its planar
+    /// channels — the training/tokenization memory peak no longer carries
+    /// ~2 bytes/sample of stale input. The default (false) keeps the
+    /// buffer untouched for the caller.
+    free_input_pixels: bool = false,
     /// cjxl `-d`: the Butteraugli distance of the lossy VarDCT path
     /// (`encodeLossy`); 0 (the default) keeps the lossless modular path.
     distance: f32 = 0,
@@ -763,11 +770,34 @@ const FrameEncoder = struct {
             const maxval_f64: f64 = @floatFromInt((@as(u64, 1) << @intCast(sample_bits)) - 1);
 
             for (0..ch_h) |y| {
+                const dst_row = dst.row(y);
+                if (factor == 1 and !is_fp) {
+                    // Fast path (the common lossless PNG case): straight
+                    // deinterleave with hoisted row slices — the generic
+                    // path re-derived bounds-checked accessors per pixel.
+                    switch (self.input) {
+                        .int => |pb| {
+                            const nch = pb.numChannels();
+                            const src_row = pb.data[(y * in_w) * nch ..][0 .. ch_w * nch];
+                            for (0..ch_w) |x| {
+                                dst_row[x] = src_row[x * nch + c];
+                            }
+                        },
+                        .planes => |mp| {
+                            const src_row = mp.planes[c][y * in_w ..][0..ch_w];
+                            for (0..ch_w) |x| {
+                                dst_row[x] = src_row[x];
+                            }
+                        },
+                        .float => unreachable,
+                    }
+                    continue;
+                }
                 for (0..ch_w) |x| {
                     if (factor == 1) {
                         // No downsampling: integer input keeps its exact
                         // samples; float input converts to the bit pattern.
-                        dst.row(y)[x] = if (is_fp)
+                        dst_row[x] = if (is_fp)
                             try float_convert.floatToInt(getter.atFloat(x, y, c), sample_bits, exp_bits)
                         else
                             getter.atInt(x, y, c);
@@ -998,6 +1028,25 @@ const FrameEncoder = struct {
         return gi;
     }
 
+    /// Releases the pixel data of the channels fully covered by group
+    /// streams (multi-group, non-responsive frames): the global stream
+    /// tokenizes only the channels before the first big one, and every
+    /// group stream works on its own rect copy, so the full-image planes
+    /// are dead weight from buildStreams on. Geometry (w/h/shifts) is kept
+    /// for the later size decisions — libjxl similarly drops group-covered
+    /// data from the global image. Responsive/progressive frames keep the
+    /// planes (their squeeze ladder re-uses channel geometry).
+    fn freeGroupCoveredChannels(self: *FrameEncoder) void {
+        const beginc = self.firstBigChannel();
+        var c = beginc;
+        while (c < self.full_image.channels.items.len) : (c += 1) {
+            const ch = &self.full_image.channels.items[c];
+            if (ch.w > self.fd.group_dim or ch.h > self.fd.group_dim) {
+                ch.plane.deinit();
+            }
+        }
+    }
+
     fn buildStreams(self: *FrameEncoder) !void {
         const fd = &self.fd;
         const group_dim = fd.group_dim;
@@ -1072,10 +1121,13 @@ const FrameEncoder = struct {
         const tier = self.tier;
         self.modular_options.max_chan_size = self.fd.group_dim;
         self.modular_options.predictor = self.predictorSet();
-
-        // Tree: fixed trees for the fast tiers (libjxl ComputeTree's
-        // `speed_tier >= kFalcon` branch), the learned tree otherwise.
-        if (tier.fixed_tree) |kind| {
+        stream.timing = timing;
+        {
+            const t = stageStart();
+            defer stageEnd("tokenize:tree_tokens", t);
+            // Tree: fixed trees for the fast tiers (libjxl ComputeTree's
+            // `speed_tier >= kFalcon` branch), the learned tree otherwise.
+            if (tier.fixed_tree) |kind| {
             // Total pixels over the tree-relevant streams (libjxl counts the
             // channels up to the first one bigger than the group size).
             const bitdepth = self.transformBitDepth();
@@ -1129,16 +1181,25 @@ const FrameEncoder = struct {
 
             self.tree = try stream.trainTree(self.allocator, train_streams.items, &self.modular_options);
         }
+        }
         var decoded_tree = ma.Tree.empty;
-        try stream.tokenizeTree(self.allocator, self.tree.items, &self.tree_tokens, &decoded_tree);
+        {
+            const t = stageStart();
+            defer stageEnd("tokenize:tokenize_tree", t);
+            try stream.tokenizeTree(self.allocator, self.tree.items, &self.tree_tokens, &decoded_tree);
+        }
         self.tree.deinit(self.allocator);
         self.tree = decoded_tree;
 
         // Tokenize every stream with the decoder-side tree and the stream's
         // own weighted-predictor header (the WP-mode search result).
-        try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
-        for (self.group_streams.items) |*gs| {
-            try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+        {
+            const t = stageStart();
+            defer stageEnd("tokenize:streams", t);
+            try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
+            for (self.group_streams.items) |*gs| {
+                try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+            }
         }
 
         // Per-stream distance multipliers for the LZ77 RLE encoder: the
@@ -1493,7 +1554,7 @@ fn writePatchReferenceFrameXyb(
     try writeFrame(&rfe, writer, null);
 }
 
-pub fn encode(allocator: Allocator, pixels: *const PixelBuffer, opts: EncodeOptions, writer: *BitWriter) EncodeError!void {
+pub fn encode(allocator: Allocator, pixels: *PixelBuffer, opts: EncodeOptions, writer: *BitWriter) EncodeError!void {
     try checkOpts(opts);
     var fe = FrameEncoder.init(allocator, .{ .int = pixels }, opts);
     defer fe.deinit();
@@ -1504,6 +1565,17 @@ pub fn encode(allocator: Allocator, pixels: *const PixelBuffer, opts: EncodeOpti
     var phase = PatchPhase.init(allocator);
     defer phase.deinit();
     try prepareFrame(&fe, &phase);
+
+    // The interleaved input copy is dead once the encoder owns its planar
+    // channels (nothing after prepareFrame reads pixel data — only the
+    // geometry/metadata fields). With `free_input_pixels` the caller
+    // transferred ownership, so free it here: the training/tokenization
+    // peak does not carry ~2 bytes/sample of stale input, and the empty
+    // slice keeps a later `deinit` a no-op.
+    if (opts.free_input_pixels and pixels.data.len > 0) {
+        allocator.free(pixels.data);
+        pixels.data = &.{};
+    }
 
     // --- Headers + [patch reference frame] + the main frame ---
     try writeCodestreamHeaders(&fe, writer);
@@ -1691,6 +1763,7 @@ fn prepareFrame(fe: *FrameEncoder, phase: ?*PatchPhase) !void {
     {
         const t = stageStart();
         try fe.buildStreams();
+        if (!fe.opts.responsive) fe.freeGroupCoveredChannels();
         stageEnd("local_transforms+streams", t);
     }
     {

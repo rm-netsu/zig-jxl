@@ -131,7 +131,7 @@ fn fillNoise(pb: *PixelBuffer, seed: u64) void {
 
 fn encodeBytes(
     allocator: Allocator,
-    pb: *const PixelBuffer,
+    pb: *PixelBuffer,
     opts: encoder.EncodeOptions,
 ) ![]u8 {
     var w = BitWriter.init(allocator);
@@ -143,7 +143,7 @@ fn encodeBytes(
 
 fn roundtripPatches(
     allocator: Allocator,
-    pb: *const PixelBuffer,
+    pb: *PixelBuffer,
     opts: encoder.EncodeOptions,
 ) !void {
     const bytes = try encodeBytes(allocator, pb, opts);

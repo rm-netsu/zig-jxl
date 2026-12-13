@@ -109,7 +109,10 @@ Two things this port does differently from libjxl on purpose: every
 frame's MA tree is trained with the full 14-predictor Variable set
 (libjxl uses the 2-predictor Best set at efforts 3-9 and Zero for
 squeeze; +2-7% measured here), and tree training samples every pixel
-(libjxl subsamples).
+(libjxl subsamples). That policy costs encode time; a bit-exact
+optimization round (identical output files, `cmp`-verified) made the
+default lossless encode **1.8x faster** with **8-18% lower peak RAM**
+(see [docs/lossless-benchmarks.md](docs/lossless-benchmarks.md)).
 
 ## What works (summary)
 

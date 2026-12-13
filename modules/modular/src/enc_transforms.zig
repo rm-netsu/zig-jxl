@@ -176,6 +176,23 @@ pub fn fwdRct(image: *Image, begin_c: usize, rct_type: u32) !bool {
 
 const estimate_cutoffs = [_]u32{ 0, 1, 3, 5, 7, 11, 15, 23, 31, 47, 63, 95, 127, 191, 255, 392, 500 };
 
+/// Precomputed context table for `estimateCost`: ctx = number of cutoffs
+/// strictly greater than the local-activity value, which saturates at 500
+/// (the largest cutoff) — the identical result to the original 17-compare
+/// linear scan, as one table lookup.
+const estimate_ctx_lut = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [501]u8 = undefined;
+    for (0..501) |v| {
+        var ctx: usize = 0;
+        for (estimate_cutoffs) |c| {
+            if (v < c) ctx += 1;
+        }
+        t[v] = @intCast(ctx);
+    }
+    break :blk t;
+};
+
 /// Port of `EstimateCost` (scalar): gradient-prediction residuals bucketed
 /// by a local-activity context; returns the estimated entropy cost in bits.
 pub fn estimateCost(allocator: Allocator, image: *const Image) !f64 {
@@ -200,10 +217,7 @@ pub fn estimateCost(allocator: Allocator, image: *const Image) !f64 {
                 const max_v = @max(left, @max(top, topleft));
                 const min_v = @min(left, @min(top, topleft));
                 const max_diff: u64 = @intCast(@as(i64, max_v) - @as(i64, min_v));
-                var ctx: usize = 0;
-                for (estimate_cutoffs) |c| {
-                    if (max_diff < c) ctx += 1;
-                }
+                const ctx: usize = estimate_ctx_lut[@intCast(@min(max_diff, 500))];
                 const res: pixel_type = @truncate(@as(pixel_type_w, r[x]) -
                     @as(pixel_type_w, clampedGradient(top, left, topleft)));
                 const tok = config.encode(packSigned(res));

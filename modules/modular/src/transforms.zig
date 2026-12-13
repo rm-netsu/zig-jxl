@@ -483,6 +483,22 @@ pub fn inversePalette(image: *Image, begin_c: u32, nb_colors: u32, nb_deltas: u3
                     p[x] = getPaletteValue(pal_ch, index, 0, palette_w, bit_depth);
                 }
             }
+        } else if (nb <= 8) {
+            // Row-hoisted lookup: the destination channel rows are sliced
+            // once per row instead of per sample (identical values).
+            for (0..v) |y| {
+                const index_row = image.channels.items[c0].row(y);
+                var dst_rows: [8][]pixel_type = undefined;
+                for (0..nb) |c| {
+                    dst_rows[c] = image.channels.items[c0 + c].row(y);
+                }
+                for (0..w) |x| {
+                    const index: i64 = index_row[x];
+                    for (0..nb) |c| {
+                        dst_rows[c][x] = getPaletteValue(pal_ch, index, c, palette_w, bit_depth);
+                    }
+                }
+            }
         } else {
             for (0..v) |y| {
                 const index_row = image.channels.items[c0].row(y);

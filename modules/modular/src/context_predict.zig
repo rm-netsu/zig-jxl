@@ -966,6 +966,35 @@ pub fn predictLearnAll(
     );
 }
 
+/// No-edge-cases form of `predictLearnAll` (valid for x > 1, x + 2 < w,
+/// y > 1). The skipped reference-channel copy only affects property slots
+/// >= kNumNonrefProperties, which tree training never reads, so the
+/// gathered samples are identical to the general path on interior pixels.
+pub fn predictLearnAllNEC(
+    p: Properties,
+    w: usize,
+    plane: *const image_mod.Plane(pixel_type),
+    x: usize,
+    y: usize,
+    references: *const Channel,
+    wp_state: *weighted.State,
+    predictions: []pixel_type_w,
+) void {
+    _ = detail.predict(
+        detail.kForceComputeProperties | detail.kUseWP | detail.kAllPredictions | detail.kNoEdgeCases,
+        p,
+        w,
+        plane,
+        x,
+        y,
+        .zero,
+        null,
+        references,
+        wp_state,
+        predictions,
+    );
+}
+
 pub fn predictLearnNEC(
     p: Properties,
     w: usize,
