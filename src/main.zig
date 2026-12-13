@@ -276,6 +276,8 @@ fn encodeCommand(
                 10,
             );
             if (group_size_shift > 3) return error.InvalidGroupSizeShift;
+        } else if (std.mem.eql(u8, arg, "--timing")) {
+            jxl.codec.encoder.timing = true;
         } else if (std.mem.eql(u8, arg, "--effort") or
             std.mem.eql(u8, arg, "-e"))
         {

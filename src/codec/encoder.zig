@@ -1053,9 +1053,25 @@ const FrameEncoder = struct {
         }
     }
 
+    /// Tree-training predictor set. libjxl's ladder (enc_modular.cc) uses
+    /// Zero for squeeze residuals, Variable only at glacier (effort 10)
+    /// and Best {Gradient, Weighted} at efforts 4-9; this port trains
+    /// every frame — responsive included — with the full Variable set
+    /// (all 14 decoder-side predictors as leaf candidates), which measures
+    /// smaller everywhere it was tried: −2.0% to −7.1% vs Best on flat/mixed
+    /// art at effort 7 and −0.2% to −0.6% vs Zero on squeezed frames. The
+    /// extra candidates cost a few tree bits and training time, never
+    /// correctness (the tree token stream codes spec predictor enums, so
+    /// the candidate set is purely an encoder-side search decision).
+    fn predictorSet(self: *const FrameEncoder) options.Predictor {
+        _ = self;
+        return .variable;
+    }
+
     fn trainAndTokenize(self: *FrameEncoder) !void {
         const tier = self.tier;
         self.modular_options.max_chan_size = self.fd.group_dim;
+        self.modular_options.predictor = self.predictorSet();
 
         // Tree: fixed trees for the fast tiers (libjxl ComputeTree's
         // `speed_tier >= kFalcon` branch), the learned tree otherwise.
@@ -1626,6 +1642,27 @@ pub const PatchPhase = struct {
     }
 };
 
+/// Stage timing (set by the CLI `--timing` flag): per-stage milliseconds of
+/// each frame, written to stderr. Development aid for the lossless path.
+pub var timing: bool = false;
+
+fn monotonicNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn stageStart() ?u64 {
+    if (!timing) return null;
+    return monotonicNs();
+}
+
+fn stageEnd(name: []const u8, t0: ?u64) void {
+    if (t0 == null) return;
+    const dt_ms = (monotonicNs() - t0.?) / std.time.ns_per_ms;
+    std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
+}
+
 /// Builds metadata, frame header, channels, transforms, streams and tokens
 /// for one frame (the shared part of `encode`, `encodeFloat` and
 /// `encodeAnimation`). `phase` receives the patch artifacts (the search
@@ -1635,14 +1672,32 @@ fn prepareFrame(fe: *FrameEncoder, phase: ?*PatchPhase) !void {
     // cjxl -p implies responsive: "Modular has to be squeezed to show
     // progressive HF passes" (libjxl enc_frame.cc).
     if (fe.opts.progressive) fe.opts.responsive = true;
+    const t0 = stageStart();
     try fe.buildMetadata();
     fe.fd = stream.FrameDim.init(fe.inXsize(), fe.inYsize(), fe.opts.group_size_shift, fe.opts.resampling);
     try fe.buildFrameHeader();
     try fe.buildChannels();
-    if (phase) |ph| try tryPatches(fe, ph);
-    try fe.applyGlobalTransforms();
-    try fe.buildStreams();
-    try fe.trainAndTokenize();
+    stageEnd("channels", t0);
+    {
+        const t = stageStart();
+        if (phase) |ph| try tryPatches(fe, ph);
+        stageEnd("patches", t);
+    }
+    {
+        const t = stageStart();
+        try fe.applyGlobalTransforms();
+        stageEnd("global_transforms", t);
+    }
+    {
+        const t = stageStart();
+        try fe.buildStreams();
+        stageEnd("local_transforms+streams", t);
+    }
+    {
+        const t = stageStart();
+        try fe.trainAndTokenize();
+        stageEnd("tree+tokenize", t);
+    }
 }
 
 /// The encoder-side patch search for one frame (libjxl

@@ -673,7 +673,11 @@ pub const TrainStream = struct {
 /// The default (mode-0) WP header used when a stream has no searched one.
 const default_wp_header = weighted.Header.defaults;
 
-/// Samples every pixel (nb_repeats = 1) with the Variable predictor set.
+/// Samples every pixel (nb_repeats = 1) with the predictor set chosen by
+/// `opts.predictor` (libjxl's `ModularOptions::predictor`; the tree-training
+/// candidate leaf predictors — Variable at glacier, Best/Gradient/
+/// Weighted/Zero at the other tiers). `undefined_predictor` keeps the full
+/// Variable set (the historical behavior of this port).
 pub fn trainTree(
     allocator: Allocator,
     streams: []const TrainStream,
@@ -681,7 +685,11 @@ pub fn trainTree(
 ) !ma.Tree {
     var ts = ma_encode.TreeSamples.init(allocator);
     defer ts.deinit();
-    try ts.setPredictor(.variable, opts.wp_tree_mode);
+    const predictor_set: options.Predictor = if (opts.predictor == options.Predictor.undefined_predictor)
+        .variable
+    else
+        opts.predictor;
+    try ts.setPredictor(predictor_set, opts.wp_tree_mode);
     try ts.setProperties(opts.splitting_heuristics_properties, opts.wp_tree_mode);
 
     var max_c: u32 = 0;
