@@ -109,12 +109,23 @@ pub fn fwdRctChannels(
     for (0..3) |k| inp[k] = in[rctSlot(permutation, @intCast(k))];
     if (custom == 0) {
         // Permutation only: move pixel data into the permuted positions.
+        // Per-pixel read-all-then-write (not row @memcpy) so the same call
+        // is safe when out aliases in — fwdRct applies it in place.
         var y: usize = 0;
         while (y < h) : (y += 1) {
-            for (0..3) |k| {
-                const src = inp[k].row(y);
-                const dst = out[k].row(y);
-                @memcpy(dst[0..w], src[0..w]);
+            const r0: []const pixel_type = inp[0].row(y);
+            const r1: []const pixel_type = inp[1].row(y);
+            const r2: []const pixel_type = inp[2].row(y);
+            const w0: []pixel_type = out[0].row(y);
+            const w1: []pixel_type = out[1].row(y);
+            const w2: []pixel_type = out[2].row(y);
+            for (0..w) |x| {
+                const a = r0[x];
+                const b = r1[x];
+                const c = r2[x];
+                w0[x] = a;
+                w1[x] = b;
+                w2[x] = c;
             }
         }
         return;
@@ -141,6 +152,13 @@ pub fn fwdRctChannels(
 
 /// Port of `FwdRct(Image&, begin_c, rct_type)` (in-place). Returns false for
 /// the no-op type (nothing recorded, as in libjxl).
+///
+/// Runs truly in place, with no scratch channels: `fwdRctChannels` reads
+/// all three inputs of a pixel before writing any output for it (rows and
+/// pixels are independent), so outputs may alias the inputs for every
+/// permutation — including the pure-permutation copy path, which is why
+/// that path is a per-pixel read-then-write loop rather than row memcpys.
+/// Saves the three scratch allocations plus two full copies per call.
 pub fn fwdRct(image: *Image, begin_c: usize, rct_type: u32) !bool {
     try transforms.checkEqualChannels(image, begin_c, begin_c + 2);
     if (rct_type == 0) return false;
@@ -149,24 +167,12 @@ pub fn fwdRct(image: *Image, begin_c: usize, rct_type: u32) !bool {
         &image.channels.items[begin_c + 1],
         &image.channels.items[begin_c + 2],
     };
-    // Write through scratch channels: the permuted output positions may
-    // alias the inputs, and whole-row moves must not overlap.
-    const w = image.channels.items[begin_c].w;
-    const h = image.channels.items[begin_c].h;
-    var scratch: [3]Channel = undefined;
-    var made: usize = 0;
-    errdefer for (scratch[0..made]) |*ch| ch.deinit();
-    for (0..3) |k| {
-        scratch[k] = try Channel.create(image.gpa, w, h, image.channels.items[begin_c].hshift, image.channels.items[begin_c].vshift);
-        made += 1;
-    }
-    const out_ptrs: [3]*Channel = .{ &scratch[0], &scratch[1], &scratch[2] };
+    const out_ptrs: [3]*Channel = .{
+        @constCast(in[0]),
+        @constCast(in[1]),
+        @constCast(in[2]),
+    };
     fwdRctChannels(in, out_ptrs, rct_type);
-    for (0..3) |k| {
-        const target = &image.channels.items[begin_c + k];
-        target.deinit();
-        target.* = scratch[k];
-    }
     return true;
 }
 
@@ -1064,19 +1070,32 @@ pub fn tryLocalRct(
         }
     }
 
-    // Restore the originals, then apply the winning RCT (if any).
-    for (0..3) |k| {
-        const target = &image.channels.items[nb_meta + k];
-        @memcpy(target.plane.data, orig[k].plane.data);
+    // Keep the originals only when no candidate won: the winning RCT is
+    // written straight from the saved originals (exactly the transform the
+    // search loop evaluated), so the restore-copy + doTransform re-apply
+    // (another two full copies plus three scratch channels via fwdRct)
+    // only happens for the no-op case, which needs no transform at all.
+    if (best_rct == 0) {
+        for (0..3) |k| {
+            const target = &image.channels.items[nb_meta + k];
+            @memcpy(target.plane.data, orig[k].plane.data);
+        }
+        return;
     }
-    if (best_rct != 0) {
-        var t = Transform.init(allocator);
-        defer t.deinit();
-        t.id = .rct;
-        t.begin_c = @intCast(nb_meta);
-        t.rct_type = best_rct;
-        _ = try doTransform(allocator, image, &t, .{}, transforms_out);
-    }
+    const out: [3]*Channel = .{
+        &image.channels.items[nb_meta + 0],
+        &image.channels.items[nb_meta + 1],
+        &image.channels.items[nb_meta + 2],
+    };
+    fwdRctChannels(in, out, best_rct);
+    // Record the winner with doTransform's field set (empty squeezes,
+    // same id/begin_c/rct_type) — but without re-running the transform
+    // through fwdRct, since the data is already in place.
+    var t = Transform.init(allocator);
+    t.id = .rct;
+    t.begin_c = @intCast(nb_meta);
+    t.rct_type = best_rct;
+    try transforms_out.append(allocator, t);
 }
 
 // ---------------------------------------------------------------------------

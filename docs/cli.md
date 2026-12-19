@@ -15,7 +15,11 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                                        # libjxl nb_repeats — e7 0.5,
                                        # e9/e10 0.65; 1 = train on every
                                        # pixel, best ratio, slowest)
-                  [--timing]           # per-stage encode timing to stderr
+                  [--timing]           # per-stage encode timing + the
+                                       # peak-RSS trace to stderr (each
+                                       # stage that raised the HWM is
+                                       # tagged; the entropy stage is
+                                       # timed too)
                   [-d/--distance D]    # lossy VarDCT (RGB input, D > 0);
                                        # patches default on at effort >= 7
                   [--epf 0..3]         # lossy loop filter (cjxl --epf;

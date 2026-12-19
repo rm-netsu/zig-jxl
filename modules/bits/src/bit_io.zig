@@ -219,6 +219,15 @@ pub const BitWriter = struct {
         _ = self.w.alignToByte() catch @panic("OOM");
     }
 
+    /// Appends whole bytes (bulk `putSlice`); requires byte alignment —
+    /// callers must `zeroPadToByte` first (all current call sites write
+    /// TOC-padded section data, so this is always aligned). Emits the same
+    /// bits as the per-byte `write(8, b)` loop it replaces.
+    pub fn writeBytes(self: *BitWriter, bytes: []const u8) void {
+        std.debug.assert(self.w.bitPosition() % kBitsPerByte == 0);
+        self.w.writeBytes(bytes) catch @panic("OOM");
+    }
+
     /// Concatenates another writer's bits without aligning first.
     pub fn appendUnaligned(self: *BitWriter, other: *BitWriter) void {
         other.w.flushReady() catch @panic("OOM");

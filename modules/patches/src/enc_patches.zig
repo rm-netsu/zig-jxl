@@ -329,6 +329,20 @@ pub fn findTextLikePatchesXyb(
     );
 }
 
+/// Reads the flood-fill background image (the u32 source-index encoding):
+/// pixel `p` carries the seed pixel whose color flooded there, so the
+/// background color of `p` is `opsin.colorAt` of that seed — the exact
+/// float `bg_planes` copy held in libjxl, recomputed from the same plane
+/// sample and scale (bit-exact).
+fn bgColorAt(opsin: *const Opsin, background: []const u32, xsize: usize, p: XY) [3]f32 {
+    const idx = background[p.y * xsize + p.x];
+    const src = XY{
+        .x = @intCast(idx % @as(u32, @intCast(xsize))),
+        .y = @intCast(idx / @as(u32, @intCast(xsize))),
+    };
+    return opsin.colorAt(src.x, src.y);
+}
+
 fn findTextLikePatchesImpl(
     allocator: Allocator,
     opsin: Opsin,
@@ -418,13 +432,16 @@ fn findTextLikePatchesImpl(
     const is_background = try allocator.alloc(u8, xsize * ysize);
     defer allocator.free(is_background);
     @memset(is_background, 0);
-    const background = try allocator.alloc(f32, 3 * xsize * ysize);
+    // The background image stores, per flooded pixel, the *source* seed
+    // pixel whose color the flood carried there (libjxl keeps the float
+    // `fpixels` copy). Storing the u32 source index (4 B/px instead of
+    // 3×f32 = 12 B/px) and recomputing `colorAt(src)` on read is
+    // bit-exact — `colorAt` is a pure load+scale of the same plane
+    // sample — and cuts the patch-search peak by 8 bytes per pixel
+    // (several hundred MB on a 10 MP image).
+    const background = try allocator.alloc(u32, xsize * ysize);
     defer allocator.free(background);
-    const bg_planes = [3][]f32{
-        background[0 .. xsize * ysize],
-        background[xsize * ysize .. 2 * xsize * ysize],
-        background[2 * xsize * ysize .. 3 * xsize * ysize],
-    };
+    @memset(background, std.math.maxInt(u32));
 
     const QueueEntry = struct { cur: XY, src: XY };
     var queue: std.ArrayList(QueueEntry) = .empty;
@@ -461,10 +478,7 @@ fn findTextLikePatchesImpl(
     while (queue_front < queue.items.len) : (queue_front += 1) {
         const cur = queue.items[queue_front].cur;
         const src = queue.items[queue_front].src;
-        const src_color = opsin.colorAt(src.x, src.y);
-        for (0..3) |c| {
-            bg_planes[c][cur.y * xsize + cur.x] = src_color[c];
-        }
+        background[cur.y * xsize + cur.x] = src.y * @as(u32, @intCast(xsize)) + @as(u32, @intCast(src.x));
         var dy: i32 = -kSearchRadius;
         while (dy <= kSearchRadius) : (dy += 1) {
             var dx: i32 = -kSearchRadius;
@@ -562,16 +576,8 @@ fn findTextLikePatchesImpl(
                             } else {
                                 // is_similar_b(next, reference) over the
                                 // background image.
-                                const v1 = .{
-                                    bg_planes[0][reference.y * xsize + reference.x],
-                                    bg_planes[1][reference.y * xsize + reference.x],
-                                    bg_planes[2][reference.y * xsize + reference.x],
-                                };
-                                const v2 = .{
-                                    bg_planes[0][next.y * xsize + next.x],
-                                    bg_planes[1][next.y * xsize + next.x],
-                                    bg_planes[2][next.y * xsize + next.x],
-                                };
+                                const v1 = bgColorAt(&opsin, background, xsize, reference);
+                                const v2 = bgColorAt(&opsin, background, xsize, next);
                                 if (!pci.isSimilarV(
                                     v1,
                                     v2,
@@ -590,11 +596,7 @@ fn findTextLikePatchesImpl(
             {
                 continue;
             }
-            const ref = [3]f32{
-                bg_planes[0][reference.y * xsize + reference.x],
-                bg_planes[1][reference.y * xsize + reference.x],
-                bg_planes[2][reference.y * xsize + reference.x],
-            };
+            const ref = bgColorAt(&opsin, background, xsize, reference);
             var has_similar = false;
             {
                 const iy_begin: usize = @intCast(

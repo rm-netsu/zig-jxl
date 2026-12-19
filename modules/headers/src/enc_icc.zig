@@ -460,7 +460,7 @@ pub fn writeICC(allocator: Allocator, icc_bytes: []const u8, writer: *BitWriter)
             if (i > 0) enc.items[i - 1] else 0,
             if (i > 1) enc.items[i - 2] else 0,
         ));
-        tokens.appendAssumeCapacity(.{ .context = ctx, .value = enc.items[i] });
+        tokens.appendAssumeCapacity(.{ .context = @intCast(ctx), .value = enc.items[i] });
     }
     var params = enc_ans.HistogramParams{};
     params.lz77_method = if (enc.items.len < 16384) .kOptimal else .kLZ77;

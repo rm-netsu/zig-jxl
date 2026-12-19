@@ -1281,6 +1281,13 @@ pub fn writeTokens(
     defer out.deinit(allocator);
     var out_nbits: std.ArrayList(u8) = .empty;
     defer out_nbits.deinit(allocator);
+    // Both lists append one entry per full 56-bit accumulator; the natural
+    // fill rate is ~total_bits/56 <= tokens.len/2 entries (symbol + extra
+    // bits average well under 56 bits), so pre-growing to tokens.len/2
+    // absorbs the whole stream without the realloc-and-copy storm of
+    // doubling growth (a multi-MB copy chain for large token streams).
+    try out.ensureTotalCapacity(allocator, tokens.len / 2 + 16);
+    try out_nbits.ensureTotalCapacity(allocator, tokens.len / 2 + 16);
     var allbits: u64 = 0;
     var numallbits: usize = 0;
     // Writes in *reversed* order.

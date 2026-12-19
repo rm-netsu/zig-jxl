@@ -116,6 +116,17 @@ const SymbolCostEstimator = struct {
 };
 
 /// Port of `ApplyLZ77_RLE`.
+///
+/// Two passes over the token block: the decision pass computes the
+/// cumulative symbol costs and the bit-decrease and records the accepted
+/// runs in a flat bitset without materializing any tokens (the reject
+/// case — the common one for photographic input, where runs are short
+/// and RLE loses — then allocates nothing beyond the cost table), and
+/// the materializing pass runs only after the accept decision, replaying
+/// the recorded decisions. The single-pass form built a full second copy
+/// of every token stream up front and threw it away on rejection — a
+/// transient as large as the whole token block (several hundred MB on
+/// 10 MP images).
 fn applyLZ77RLE(
     allocator: std.mem.Allocator,
     params: *const HistogramParams,
@@ -123,12 +134,6 @@ fn applyLZ77RLE(
     tokens: []const std.ArrayList(Token),
     lz77: *const LZ77Params,
 ) ![]std.ArrayList(Token) {
-    const tokens_lz77 = try allocator.alloc(std.ArrayList(Token), tokens.len);
-    for (tokens_lz77) |*t| t.* = .empty;
-    errdefer {
-        for (tokens_lz77) |*t| t.deinit(allocator);
-        allocator.free(tokens_lz77);
-    }
     var sce = try SymbolCostEstimator.init(allocator, num_contexts, params.force_huffman, tokens, lz77);
     defer sce.deinit();
     var bit_decrease: f32 = 0;
@@ -136,18 +141,74 @@ fn applyLZ77RLE(
     var sym_cost: std.ArrayList(f32) = .empty;
     defer sym_cost.deinit(allocator);
     const uint_config = HybridUintConfig.default;
-    for (tokens, 0..) |in, stream| {
-        const distance_multiplier: usize = if (params.image_widths.len > stream) params.image_widths[stream] else 0;
-        const out = &tokens_lz77[stream];
+
+    // Flat bitset of accepted run-start positions over the concatenated
+    // token streams (1 bit per token).
+    var total_tokens: usize = 0;
+    for (tokens) |in| total_tokens += in.items.len;
+    const n_words = (total_tokens + 63) / 64;
+    const accepted = try allocator.alloc(u64, n_words);
+    defer allocator.free(accepted);
+    @memset(accepted, 0);
+
+    // Decision pass: cumulative costs + run detection, no token output.
+    var base: usize = 0;
+    for (tokens, 0..) |in, stream_index| {
+        const distance_multiplier: usize = if (params.image_widths.len > stream_index) params.image_widths[stream_index] else 0;
+        _ = distance_multiplier;
         total_symbols += in.items.len;
-        // Cumulative sum of bit costs.
         try sym_cost.resize(allocator, in.items.len + 1);
         sym_cost.items[0] = 0;
         for (in.items, 0..) |tok_in, i| {
             const e = uint_config.encode(tok_in.value);
             sym_cost.items[i + 1] = sce.bitsAt(tok_in.context, e.token) + @as(f32, @floatFromInt(e.nbits)) + sym_cost.items[i];
         }
-        try out.ensureTotalCapacity(allocator, in.items.len);
+        var i: usize = 0;
+        while (i < in.items.len) : (i += 1) {
+            var num_to_copy: usize = 0;
+            if (i > 0) {
+                while (i + num_to_copy < in.items.len) : (num_to_copy += 1) {
+                    if (in.items[i + num_to_copy].value != in.items[i - 1].value) {
+                        break;
+                    }
+                }
+            }
+            if (num_to_copy == 0) continue;
+            const cost = sym_cost.items[i + num_to_copy] - sym_cost.items[i];
+            const lz77_len = num_to_copy -% lz77.min_length;
+            const lz77_cost: f32 = if (num_to_copy >= lz77.min_length)
+                @as(f32, @floatFromInt(bits.ceilLog2Nonzero(lz77_len + 1))) + 1
+            else
+                0;
+            if (num_to_copy < lz77.min_length or cost <= lz77_cost) {
+                i += num_to_copy - 1;
+                continue;
+            }
+            const bit = base + i;
+            accepted[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+            bit_decrease += cost - lz77_cost;
+            i += num_to_copy - 1;
+        }
+        base += in.items.len;
+    }
+
+    if (bit_decrease <= @as(f32, @floatFromInt(total_symbols)) * 0.2 + 16) {
+        return &.{};
+    }
+
+    // Materializing pass (accepted): re-walk the same runs and replay the
+    // recorded decisions — the run boundaries depend only on the token
+    // values, so the output is the single-pass form's exactly.
+    const tokens_lz77 = try allocator.alloc(std.ArrayList(Token), tokens.len);
+    for (tokens_lz77) |*t| t.* = .empty;
+    errdefer {
+        for (tokens_lz77) |*t| t.deinit(allocator);
+        allocator.free(tokens_lz77);
+    }
+    base = 0;
+    for (tokens, 0..) |in, stream_index| {
+        const distance_multiplier: usize = if (params.image_widths.len > stream_index) params.image_widths[stream_index] else 0;
+        const out = &tokens_lz77[stream_index];
         var i: usize = 0;
         while (i < in.items.len) : (i += 1) {
             var num_to_copy: usize = 0;
@@ -166,14 +227,10 @@ fn applyLZ77RLE(
                 try out.append(allocator, in.items[i]);
                 continue;
             }
-            const cost = sym_cost.items[i + num_to_copy] - sym_cost.items[i];
-            // This subtraction might overflow, but that's OK.
             const lz77_len = num_to_copy -% lz77.min_length;
-            const lz77_cost: f32 = if (num_to_copy >= lz77.min_length)
-                @as(f32, @floatFromInt(bits.ceilLog2Nonzero(lz77_len + 1))) + 1
-            else
-                0;
-            if (num_to_copy < lz77.min_length or cost <= lz77_cost) {
+            const bit = base + i;
+            const run_accepted = (accepted[bit / 64] >> @intCast(bit % 64)) & 1 != 0;
+            if (num_to_copy < lz77.min_length or !run_accepted) {
                 for (0..num_to_copy) |j| {
                     try out.append(allocator, in.items[i + j]);
                 }
@@ -183,18 +240,12 @@ fn applyLZ77RLE(
             // Output the LZ77 length.
             try out.append(allocator, .{ .is_lz77_length = true, .context = in.items[i].context, .value = @intCast(lz77_len) });
             i += num_to_copy - 1;
-            bit_decrease += cost - lz77_cost;
             // Output the LZ77 copy distance.
-            try out.append(allocator, .{ .is_lz77_length = false, .context = lz77.nonserialized_distance_context, .value = @intCast(distance_symbol) });
+            try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = @intCast(distance_symbol) });
         }
+        base += in.items.len;
     }
-
-    if (bit_decrease > @as(f32, @floatFromInt(total_symbols)) * 0.2 + 16) {
-        return tokens_lz77;
-    }
-    for (tokens_lz77) |*t| t.deinit(allocator);
-    allocator.free(tokens_lz77);
-    return &.{};
+    return tokens_lz77;
 }
 
 /// Hash chain for LZ77 matching (port of libjxl `HashChain`).
@@ -613,7 +664,7 @@ fn applyLZ77LZ77(
                 if (lz77_cost <= cost) {
                     out.items[out.items.len - 1].value = @intCast(len - lz77.min_length);
                     out.items[out.items.len - 1].is_lz77_length = true;
-                    try out.append(allocator, .{ .is_lz77_length = false, .context = lz77.nonserialized_distance_context, .value = @intCast(dist_symbol) });
+                    try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = @intCast(dist_symbol) });
                     bit_decrease += cost - lz77_cost;
                 } else {
                     // LZ77 match ignored, and symbol already pushed. Push all
@@ -790,13 +841,13 @@ fn applyLZ77Optimal(
             const is_lz77_length = prefix_costs[pos].dist_symbol != 0;
             if (is_lz77_length) {
                 const dist_symbol = prefix_costs[pos].dist_symbol - 1;
-                try out.append(allocator, .{ .is_lz77_length = false, .context = lz77.nonserialized_distance_context, .value = dist_symbol });
+                try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = dist_symbol });
             }
             const val: u32 = if (is_lz77_length)
                 (prefix_costs[pos].len - @as(u32, @intCast(lz77.min_length)))
             else
                 in.items[pos - 1].value;
-            try out.append(allocator, .{ .is_lz77_length = is_lz77_length, .context = prefix_costs[pos].ctx, .value = val });
+            try out.append(allocator, .{ .is_lz77_length = is_lz77_length, .context = @intCast(prefix_costs[pos].ctx), .value = val });
             pos -= prefix_costs[pos].len;
         }
         std.mem.reverse(Token, out.items);

@@ -1227,9 +1227,14 @@ const FrameEncoder = struct {
         {
             const t = stageStart();
             defer stageEnd("tokenize:streams", t);
+            var rss_stage: []const u8 = "tokenize:streams";
             try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
+            rss_stage = "tokenize:global_stream";
+            peakRssReport(rss_stage);
             for (self.group_streams.items) |*gs| {
                 try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+                rss_stage = "tokenize:group_stream";
+                peakRssReport(rss_stage);
             }
         }
 
@@ -1516,7 +1521,7 @@ fn writeDcFrameXyb(
     defer rfe.deinit();
     rfe.force_xyb_metadata = true;
     rfe.custom_dequant_dc = dc_quant;
-    try prepareFrame(&rfe, null);
+    try prepareFrame(&rfe, null, null);
 
     rfe.frame.flags = 0;
     rfe.frame.frame_type = .dc_frame;
@@ -1567,7 +1572,7 @@ fn writePatchReferenceFrameXyb(
     defer rfe.deinit();
     rfe.force_xyb_metadata = true;
     rfe.custom_dequant_dc = packed_patches.dc_quant;
-    try prepareFrame(&rfe, null);
+    try prepareFrame(&rfe, null, null);
 
     rfe.frame.flags = 0;
     rfe.frame.frame_type = .reference_only;
@@ -1595,18 +1600,7 @@ pub fn encode(allocator: Allocator, pixels: *PixelBuffer, opts: EncodeOptions, w
 
     var phase = PatchPhase.init(allocator);
     defer phase.deinit();
-    try prepareFrame(&fe, &phase);
-
-    // The interleaved input copy is dead once the encoder owns its planar
-    // channels (nothing after prepareFrame reads pixel data — only the
-    // geometry/metadata fields). With `free_input_pixels` the caller
-    // transferred ownership, so free it here: the training/tokenization
-    // peak does not carry ~2 bytes/sample of stale input, and the empty
-    // slice keeps a later `deinit` a no-op.
-    if (opts.free_input_pixels and pixels.data.len > 0) {
-        allocator.free(pixels.data);
-        pixels.data = &.{};
-    }
+    try prepareFrame(&fe, &phase, if (opts.free_input_pixels) pixels else null);
 
     // --- Headers + [patch reference frame] + the main frame ---
     try writeCodestreamHeaders(&fe, writer);
@@ -1630,7 +1624,7 @@ pub fn encodeFloat(allocator: Allocator, pixels: *const FloatPixelBuffer, opts: 
 
     var phase = PatchPhase.init(allocator);
     defer phase.deinit();
-    try prepareFrame(&fe, &phase);
+    try prepareFrame(&fe, &phase, null);
 
     // --- Headers + the single frame (float input: patch search runs for
     // fp16, libjxl's `bits_per_sample <= 16` gate; fp32 excluded like
@@ -1684,7 +1678,7 @@ pub fn encodeAnimation(
 
         var phase = PatchPhase.init(allocator);
         defer phase.deinit();
-        try prepareFrame(&fe, &phase);
+        try prepareFrame(&fe, &phase, null);
 
         // Animation metadata (identical for every frame's metadata bundle).
         fe.metadata.have_animation = true;
@@ -1766,12 +1760,55 @@ fn stageEnd(name: []const u8, t0: ?u64) void {
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
 }
 
+/// Reads the process high-water-mark RSS (VmHWM) in bytes; with `report`
+/// it prints only when the HWM grew, tagging the stage that raised the
+/// peak — the --timing peak-RAM profile.
+fn peakRssReport(stage: []const u8) void {
+    if (!timing) return;
+    var buf: [2048]u8 = undefined;
+    const text = procSelfStatus(&buf) orelse return;
+    const needle = "VmHWM:";
+    const idx = std.mem.indexOf(u8, text, needle) orelse return;
+    var it = std.mem.tokenizeAny(u8, text[idx + needle.len ..], " \t\r\n");
+    const kib = std.fmt.parseInt(usize, it.next() orelse return, 10) catch return;
+    const hwm: usize = kib * 1024;
+    if (hwm > rss_hwm) {
+        rss_hwm = hwm;
+        std.debug.print("[timing] peak rss at {s}: {d} MiB\n", .{ stage, hwm / (1024 * 1024) });
+    }
+}
+
+/// Reads /proc/self/status into `buf` (the peak-RSS reader's helper; raw
+/// posix I/O — the 0.16 std.Io API needs a threaded `Io` context, and the
+/// timing-only reader should stay context-free). The fd is opened once
+/// and kept for the process lifetime (re-seek to 0 per read): 0.16 has no
+/// plain `posix.close`, and one leaked-forever fd for a timing run beats
+/// one per stage.
+var proc_status_fd: std.posix.fd_t = -1;
+
+fn procSelfStatus(buf: []u8) ?[]const u8 {
+    if (proc_status_fd < 0) {
+        proc_status_fd = std.posix.openat(std.posix.AT.FDCWD, "/proc/self/status", .{ .ACCMODE = .RDONLY }, 0) catch return null;
+    }
+    const fd = proc_status_fd;
+    _ = std.os.linux.lseek(fd, 0, 0); // SEEK_SET back to the top of the file
+    const n = std.posix.read(fd, buf) catch return null;
+    return buf[0..n];
+}
+
+var rss_hwm: usize = 0;
+
+fn stageEndRss(name: []const u8, t0: ?u64) void {
+    stageEnd(name, t0);
+    peakRssReport(name);
+}
+
 /// Builds metadata, frame header, channels, transforms, streams and tokens
 /// for one frame (the shared part of `encode`, `encodeFloat` and
 /// `encodeAnimation`). `phase` receives the patch artifacts (the search
 /// runs between `buildChannels` and `applyGlobalTransforms`); pass null
 /// for frames that must not search (the patch reference frame itself).
-fn prepareFrame(fe: *FrameEncoder, phase: ?*PatchPhase) !void {
+fn prepareFrame(fe: *FrameEncoder, phase: ?*PatchPhase, free_input_pixels: ?*PixelBuffer) !void {
     // cjxl -p implies responsive: "Modular has to be squeezed to show
     // progressive HF passes" (libjxl enc_frame.cc).
     if (fe.opts.progressive) fe.opts.responsive = true;
@@ -1780,27 +1817,40 @@ fn prepareFrame(fe: *FrameEncoder, phase: ?*PatchPhase) !void {
     fe.fd = stream.FrameDim.init(fe.inXsize(), fe.inYsize(), fe.opts.group_size_shift, fe.opts.resampling);
     try fe.buildFrameHeader();
     try fe.buildChannels();
-    stageEnd("channels", t0);
+    stageEndRss("channels", t0);
+    // The interleaved input copy is dead once the encoder owns its planar
+    // channels (nothing after buildChannels reads pixel data — only the
+    // geometry/metadata fields). Freeing it *here*, before the patch
+    // search and every later stage, keeps ~2 bytes/sample of stale input
+    // out of the patch-search/training peak RAM (it used to linger until
+    // the end of prepareFrame); the empty slice keeps the caller's later
+    // `deinit` a no-op.
+    if (free_input_pixels) |pb| {
+        if (pb.data.len > 0) {
+            fe.allocator.free(pb.data);
+            pb.data = &.{};
+        }
+    }
     {
         const t = stageStart();
         if (phase) |ph| try tryPatches(fe, ph);
-        stageEnd("patches", t);
+        stageEndRss("patches", t);
     }
     {
         const t = stageStart();
         try fe.applyGlobalTransforms();
-        stageEnd("global_transforms", t);
+        stageEndRss("global_transforms", t);
     }
     {
         const t = stageStart();
         try fe.buildStreams();
         if (!fe.opts.responsive) fe.freeGroupCoveredChannels();
-        stageEnd("local_transforms+streams", t);
+        stageEndRss("local_transforms+streams", t);
     }
     {
         const t = stageStart();
         try fe.trainAndTokenize();
-        stageEnd("tree+tokenize", t);
+        stageEndRss("tree+tokenize", t);
     }
 }
 
@@ -2019,7 +2069,7 @@ fn writePatchReferenceFrame(fe: *FrameEncoder, packed_patches: *const enc_patche
     };
     var rfe = FrameEncoder.init(allocator, .{ .planes = &mp }, ropts);
     defer rfe.deinit();
-    try prepareFrame(&rfe, null);
+    try prepareFrame(&rfe, null, null);
 
     // Frame-header overrides (libjxl FrameInfo of the patch frame):
     // reference-only, saved into slot 3 before the color transform,
@@ -2044,9 +2094,7 @@ fn writePatchReferenceFrame(fe: *FrameEncoder, packed_patches: *const enc_patche
 /// Appends byte-aligned frame bytes (the patch reference frame) to the
 /// codestream (libjxl `writer.AppendByteAligned(special_frames)`).
 fn appendFrameBytes(writer: *BitWriter, bytes: []const u8) void {
-    for (bytes) |b| {
-        writer.write(8, b);
-    }
+    writer.writeBytes(bytes);
 }
 
 /// Writes the codestream-level headers: signature, SizeHeader,
@@ -2071,6 +2119,7 @@ fn writeCodestreamHeaders(fe: *FrameEncoder, writer: *BitWriter) !void {
 /// the DC global section starts with the patch dictionary (libjxl order:
 /// patches, splines, noise, dequant DC, modular global info).
 fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void {
+    const t_frame = stageStart();
     const allocator = fe.allocator;
     if (phase) |ph| if (ph.found) {
         fe.frame.flags |= frame_mod.Flags.kPatches;
@@ -2116,60 +2165,74 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
 
     // Tree histograms + tree tokens (6 contexts). The histogram parameters
     // follow the speed tier (libjxl HistogramParams::ForModular).
-    const tree_tokens_ans = ansTokenView(&fe.tree_tokens).*; // aliased, not copied
-    var tree_token_streams = [_]std.ArrayList(ANSToken){tree_tokens_ans};
-    var tree_code = enc_ans.EntropyEncodingData.init(allocator);
-    defer tree_code.deinit();
-    var histo_params = fe.tier.histo;
-    _ = try stream.buildHistograms(allocator, &histo_params, ma.kNumTreeContexts, tree_token_streams[0..], &tree_code, main_section);
-    _ = try stream.writeTokens(allocator, tree_tokens_ans.items, &tree_code, 0, main_section);
+    const histo_params = fe.tier.histo;
+    const t_tree = stageStart();
+    {
+        defer stageEndRss("write:tree_entropy", t_tree);
+        const tree_tokens_ans = ansTokenView(&fe.tree_tokens).*; // aliased, not copied
+        var tree_token_streams = [_]std.ArrayList(ANSToken){tree_tokens_ans};
+        var tree_code = enc_ans.EntropyEncodingData.init(allocator);
+        defer tree_code.deinit();
+        _ = try stream.buildHistograms(allocator, &histo_params, ma.kNumTreeContexts, tree_token_streams[0..], &tree_code, main_section);
+        _ = try stream.writeTokens(allocator, tree_tokens_ans.items, &tree_code, 0, main_section);
+    }
+    // The tree tokens are dead now: every stream token list below is freed
+    // right after its section is written, and this drops the tree's list
+    // from the frame's peak the same way.
+    fe.tree_tokens.clearAndFree(allocator);
 
     // Stream histograms over all streams' tokens (in-place views; the
     // FrameEncoder owns and frees the lists).
-    var all_tokens = try allocator.alloc(std.ArrayList(ANSToken), fe.tokens.items.len);
-    defer allocator.free(all_tokens);
-    for (fe.tokens.items, 0..) |*list, i| {
-        all_tokens[i] = ansTokenView(list).*;
-    }
-
-    var stream_code = enc_ans.EntropyEncodingData.init(allocator);
-    defer stream_code.deinit();
-    // The stream histograms carry the per-stream distance multipliers so the
-    // RLE distance symbols match the decoder's special-distance table (the
-    // tree token stream keeps a zero multiplier, like libjxl's
-    // EncodeGlobalInfo).
-    var stream_histo_params = histo_params;
-    stream_histo_params.image_widths = fe.image_widths.items;
-    _ = try stream.buildHistograms(allocator, &stream_histo_params, (fe.tree.items.len + 1) / 2, all_tokens, &stream_code, main_section);
-
-    // Global stream: GroupHeader (with the frame transform list) + tokens.
+    const t_histo = stageStart();
     {
-        var gh = stream.GroupHeader.init(allocator);
-        defer gh.deinit();
-        gh.use_global_tree = true;
-        gh.wp_header = fe.global_wp_header;
-        for (fe.global_transforms.items) |*t| {
-            try gh.transforms.append(allocator, t.*);
+        defer stageEndRss("write:stream_histograms", t_histo);
+        var all_tokens = try allocator.alloc(std.ArrayList(ANSToken), fe.tokens.items.len);
+        defer allocator.free(all_tokens);
+        for (fe.tokens.items, 0..) |*list, i| {
+            all_tokens[i] = ansTokenView(list).*;
         }
-        try gh.write(main_section);
-        const sid = stream.ModularStreamId.global().id(&fe.fd);
-        _ = try stream.writeTokens(allocator, all_tokens[sid].items, &stream_code, 0, main_section);
-    }
 
-    if (!is_small) {
-        // Group sections (DC groups at 1+g, AC groups after AC global);
-        // empty streams write nothing, as libjxl's EncodeStream does.
-        for (fe.group_streams.items) |*gs| {
-            const sec = &sections.items[gs.section_index];
+        var stream_code = enc_ans.EntropyEncodingData.init(allocator);
+        defer stream_code.deinit();
+        // The stream histograms carry the per-stream distance multipliers so the
+        // RLE distance symbols match the decoder's special-distance table (the
+        // tree token stream keeps a zero multiplier, like libjxl's
+        // EncodeGlobalInfo).
+        var stream_histo_params = histo_params;
+        stream_histo_params.image_widths = fe.image_widths.items;
+        _ = try stream.buildHistograms(allocator, &stream_histo_params, (fe.tree.items.len + 1) / 2, all_tokens, &stream_code, main_section);
+
+        // Global stream: GroupHeader (with the frame transform list) + tokens.
+        {
             var gh = stream.GroupHeader.init(allocator);
             defer gh.deinit();
             gh.use_global_tree = true;
-            gh.wp_header = gs.wp_header;
-            for (gs.transform_list.items) |*t| {
+            gh.wp_header = fe.global_wp_header;
+            for (fe.global_transforms.items) |*t| {
                 try gh.transforms.append(allocator, t.*);
             }
-            try gh.write(sec);
-            _ = try stream.writeTokens(allocator, all_tokens[gs.stream_id].items, &stream_code, 0, sec);
+            try gh.write(main_section);
+            const sid = stream.ModularStreamId.global().id(&fe.fd);
+            _ = try stream.writeTokens(allocator, all_tokens[sid].items, &stream_code, 0, main_section);
+        }
+        fe.tokens.items[0].clearAndFree(allocator);
+
+        if (!is_small) {
+            // Group sections (DC groups at 1+g, AC groups after AC global);
+            // empty streams write nothing, as libjxl's EncodeStream does.
+            for (fe.group_streams.items) |*gs| {
+                const sec = &sections.items[gs.section_index];
+                var gh = stream.GroupHeader.init(allocator);
+                defer gh.deinit();
+                gh.use_global_tree = true;
+                gh.wp_header = gs.wp_header;
+                for (gs.transform_list.items) |*t| {
+                    try gh.transforms.append(allocator, t.*);
+                }
+                try gh.write(sec);
+                _ = try stream.writeTokens(allocator, all_tokens[gs.stream_id].items, &stream_code, 0, sec);
+                fe.tokens.items[gs.stream_id].clearAndFree(allocator);
+            }
         }
     }
 
@@ -2217,7 +2280,7 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
         for (physical) |*sw| {
             const bytes = try sw.takeBytes();
             defer allocator.free(bytes);
-            for (bytes) |b| writer.write(8, b);
+            writer.writeBytes(bytes);
         }
     } else {
         const sizes = try allocator.alloc(u32, num_toc_entries);
@@ -2229,8 +2292,9 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
         for (sections.items) |*sw| {
             const bytes = try sw.takeBytes();
             defer allocator.free(bytes);
-            for (bytes) |b| writer.write(8, b);
+            writer.writeBytes(bytes);
         }
     }
     writer.zeroPadToByte();
+    stageEndRss("writeFrame", t_frame);
 }

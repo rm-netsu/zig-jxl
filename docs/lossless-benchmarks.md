@@ -318,3 +318,45 @@ Corpus check after this round (same method as the sampling table):
 RSS within ±2 MB, sizes and bitstream byte-identical to the sampling
 round (cmp-verified per image). The golden corpus was regenerated: the
 previous files predated the sampling round and are superseded by it.
+
+## Parallel split lanes + peak-RAM rounds (bit-identical)
+
+The round after §N+11 (CHANGES.md N+12) attacked the two remaining
+lossless-path costs with the output bits pinned: the FindBestSplit fill
+(CPU) and the patch-search / entropy-stage peaks (RAM). Images below are
+the 7-image private corpus, identified by the SHA-256 prefix of each
+source PNG (no filenames).
+
+Wall time / peak RSS per image (ReleaseFast, 2-core cgroup-quota box —
+the parallel win is capped by the ~1.3-effective-core quota here and
+scales on real hardware):
+
+| image | before | after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| 11a5987e3405 | 36.3 s | 29.5 s | 521 MB | 377 MB |
+| 573278cb8be8 | 41.3 s | 33.4 s | 527 MB | 397 MB |
+| 845a3c4387b3 | 32.0 s | 26.2 s | 540 MB | 382 MB |
+| 95755fe16331 | 51.3 s | 40.4 s | 527 MB | 379 MB |
+| c66d1981bb39 | 1.08 s | 0.96 s | 204 MB | 204 MB |
+| c73843eea746 | 2.65 s | 2.25 s | 204 MB | 204 MB |
+| d985d99c84fd | 16.6 s | 13.9 s | 268 MB | 204 MB |
+| **total** | **181.4 s** | **146.6 s** | | |
+
+Output sizes are byte-identical across the whole matrix (default, e5, e9,
+`--nb-repeats 1`, `-p`, `-R 1`, `--patches 0`, `--group-order 1`,
+responsive, PFM fp32/fp16), cmp-verified per image and per mode; every
+roundtrip stays pixel-exact.
+
+Where the RAM went: the patch-search peak (the flood-fill background
+image) dropped 12 B/px → 4 B/px by keeping the seed index instead of the
+float colors; the input interleaved buffer is freed before the patch
+search; the RLE preprocessing no longer materializes a full second token
+block when it is about to reject it; per-stream token lists die with
+their sections. The tokenize/writeFrame peaks now sit at the token block
+itself, whose size is inherent to the format's token stream.
+
+Where the CPU went: the per-property fill+sweep lanes of FindBestSplit
+(one thread per lane up to min(4, cpus), joined before the sequential
+fold; scratch per property, no allocation inside the lanes; `--timing`
+runs sequential so the profile stays additive). The fill loop itself is
+untouched — §N+11's measured floor stands.

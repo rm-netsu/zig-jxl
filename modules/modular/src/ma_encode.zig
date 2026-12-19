@@ -1238,6 +1238,230 @@ fn printSplitStats() void {
     // hundreds of frames must not write hundreds of 68 MB dumps to /tmp).
 }
 
+/// Cost of one side of a candidate split for one (property, value):
+/// the entropy bits plus a predictor-change penalty (FindBestSplit's
+/// CostInfo; hoisted to file scope for the per-property scratch below).
+const CostInfo = struct {
+    cost: f32 = std.math.floatMax(f32),
+    extra_cost: f32 = 0,
+    pred: Predictor = .zero,
+
+    fn total(self: *const CostInfo) f32 {
+        return self.cost + self.extra_cost;
+    }
+};
+
+/// Per-property scratch of the FindBestSplit property pass: the buffers the
+/// sequential form kept in node-shared ArrayLists, one private set per
+/// property so that independent threads can compute whole properties
+/// concurrently without sharing any mutable state. Every buffer is sized
+/// once per findBestSplit call to the root node's bounds (every node's
+/// token range and property-value range is a subrange) and starts
+/// all-zero; the fill/sweep discipline of the sequential form re-zeroes
+/// exactly the cells it wrote after each pass, so the buffers re-enter
+/// every property pass all-zero just the same.
+const PropScratch = struct {
+    count_increase: []i32 = &.{},
+    extra_bits_increase: []usize = &.{},
+    prop_value_used_count: []i32 = &.{},
+    costs_l: []CostInfo = &.{},
+    costs_r: []CostInfo = &.{},
+    counts_above: []i32 = &.{},
+    counts_below: []i32 = &.{},
+    first_used: usize = 0,
+    last_used: usize = 0,
+};
+
+fn freePropScratch(gpa: Allocator, s: *PropScratch) void {
+    gpa.free(s.count_increase);
+    gpa.free(s.extra_bits_increase);
+    gpa.free(s.prop_value_used_count);
+    gpa.free(s.costs_l);
+    gpa.free(s.costs_r);
+    gpa.free(s.counts_above);
+    gpa.free(s.counts_below);
+    s.* = .{};
+}
+
+/// One property's heavy pass of FindBestSplit (the phase the split search
+/// spends ~2/3 of the whole encode in): the used-value histogram, and for
+/// every predictor the count-increase fill plus the incremental sweep
+/// that folds each used property value's rows into above/below costs.
+/// Pure given the node's read-only columns and the per-property scratch —
+/// no allocation, no shared mutable state — which is what makes the
+/// property lanes of a node safely (and bit-exactly) parallelizable.
+fn propFillSweep(
+    tree_samples: *const TreeSamples,
+    rtoks: []const []const ResidualToken,
+    counts: []const i32,
+    tot_extra_bits: []const usize,
+    sample_counts: []const u16,
+    begin: usize,
+    end: usize,
+    max_symbols: usize,
+    num_predictors: usize,
+    node_predictor: Predictor,
+    change_pred_penalty: f32,
+    prop: usize,
+    s: *PropScratch,
+) void {
+    const prop_size = tree_samples.numPropertyValues(prop);
+
+    @memset(s.prop_value_used_count[0..prop_size], 0);
+    var first_used: usize = prop_size;
+    var last_used: usize = 0;
+
+    var hist_t0: u64 = 0;
+    if (timing) hist_t0 = monoNs();
+    if (prop < tree_samples.numStaticProps()) {
+        const prop_vals = tree_samples.static_props[prop].items;
+        for (prop_vals[begin..end]) |p| {
+            s.prop_value_used_count[p] += 1;
+            last_used = @max(last_used, p);
+            first_used = @min(first_used, p);
+        }
+    } else {
+        const prop_idx = prop - tree_samples.numStaticProps();
+        const prop_vals = tree_samples.props.items[prop_idx].items;
+        for (prop_vals[begin..end]) |p| {
+            s.prop_value_used_count[p] += 1;
+            last_used = @max(last_used, p);
+            first_used = @min(first_used, p);
+        }
+    }
+    if (timing) stat_hist_ns += monoNs() - hist_t0;
+
+    @memset(s.costs_l[0..prop_size], CostInfo{});
+    @memset(s.costs_r[0..prop_size], CostInfo{});
+    s.first_used = first_used;
+    s.last_used = last_used;
+
+    // For all predictors — the cost of each side of the split.
+    // (A fused all-predictors fill was tried here and measured
+    // slower: the 14 per-value scatter regions no longer fit
+    // L1/L2, so the per-predictor streaming fill wins.)
+    for (0..num_predictors) |pred| {
+        if (timing) stat_fill_iters += end - begin;
+        var fill_t0: u64 = 0;
+        var sweep_t0: u64 = 0;
+        if (timing) fill_t0 = monoNs();
+        if (prop < tree_samples.numStaticProps()) {
+            collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, s.extra_bits_increase, begin, end, max_symbols);
+        } else {
+            const prop_idx = prop - tree_samples.numStaticProps();
+            collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, s.extra_bits_increase, begin, end, max_symbols);
+        }
+        if (timing) {
+            stat_fill_ns += monoNs() - fill_t0;
+            sweep_t0 = monoNs();
+            if (traceOn()) recordFillCall(end - begin, prop_size, last_used - first_used + 1, max_symbols, monoNs() - fill_t0);
+            if (traceOn()) {
+                if (prop < tree_samples.numStaticProps()) {
+                    dumpFillCall(0, begin, end, max_symbols, prop_size, end - begin, num_predictors, tree_samples.static_props[prop].items, &.{}, rtoks[0..num_predictors], sample_counts);
+                } else {
+                    const pdi = prop - tree_samples.numStaticProps();
+                    dumpFillCall(1, begin, end, max_symbols, prop_size, end - begin, num_predictors, &.{}, tree_samples.props.items[pdi].items, rtoks[0..num_predictors], sample_counts);
+                }
+            }
+        }
+        @memcpy(s.counts_above[0..max_symbols], counts[pred * max_symbols ..][0..max_symbols]);
+        @memset(s.counts_below[0..max_symbols], 0);
+        var extra_bits_below: usize = 0;
+        // last_used is excluded: neither side is empty.
+        var i = first_used;
+        while (i < last_used) : (i += 1) {
+            if (s.prop_value_used_count[i] == 0) continue;
+            extra_bits_below += s.extra_bits_increase[i];
+            s.extra_bits_increase[i] = 0;
+            const row = s.count_increase[i * max_symbols ..][0..max_symbols];
+            // 8-wide incremental update: above -= row, below += row,
+            // row = 0. Integer SIMD is exact, so the resulting histograms
+            // match the scalar reference.
+            var sym: usize = 0;
+            while (sym + 8 <= max_symbols) : (sym += 8) {
+                const inc: Vec8i = row[sym..][0..8].*;
+                const ab: Vec8i = s.counts_above[sym..][0..8].*;
+                const bl: Vec8i = s.counts_below[sym..][0..8].*;
+                s.counts_above[sym..][0..8].* = ab -% inc;
+                s.counts_below[sym..][0..8].* = bl +% inc;
+                row[sym..][0..8].* = @as(Vec8i, @splat(0));
+            }
+            while (sym < max_symbols) : (sym += 1) {
+                s.counts_above[sym] -= row[sym];
+                s.counts_below[sym] += row[sym];
+                row[sym] = 0;
+            }
+            if (timing) {
+                stat_sweep_steps += 1;
+                stat_estimate_calls += 2;
+                stat_symbol_steps += 2 * max_symbols;
+            }
+            const rcost = estimateBits(s.counts_above[0..max_symbols], max_symbols) +
+                @as(f32, @floatFromInt(tot_extra_bits[pred] - extra_bits_below));
+            const lcost = estimateBits(s.counts_below[0..max_symbols], max_symbols) +
+                @as(f32, @floatFromInt(extra_bits_below));
+            var penalty: f32 = 0;
+            // Do not discourage moving away from Weighted.
+            if (tree_samples.predictorFromIndex(pred) != node_predictor and
+                node_predictor != .weighted)
+            {
+                penalty = change_pred_penalty;
+            }
+            // On ties prefer Zero, penalize Weighted.
+            if (tree_samples.predictorFromIndex(pred) == .weighted) {
+                penalty += 1e-8;
+            }
+            if (tree_samples.predictorFromIndex(pred) == .zero) {
+                penalty -= 1e-8;
+            }
+            if (rcost + penalty < s.costs_r[i - first_used].total()) {
+                s.costs_r[i - first_used].cost = rcost;
+                s.costs_r[i - first_used].extra_cost = penalty;
+                s.costs_r[i - first_used].pred = tree_samples.predictorFromIndex(pred);
+            }
+            if (lcost + penalty < s.costs_l[i - first_used].total()) {
+                s.costs_l[i - first_used].cost = lcost;
+                s.costs_l[i - first_used].extra_cost = penalty;
+                s.costs_l[i - first_used].pred = tree_samples.predictorFromIndex(pred);
+            }
+        }
+        if (timing) stat_sweep_ns += monoNs() - sweep_t0;
+    }
+    // Cleanup for last_used (the row the fill wrote but the sweep never
+    // consumed).
+    s.extra_bits_increase[last_used] = 0;
+    for (0..max_symbols) |sym| {
+        s.count_increase[last_used * max_symbols + sym] = 0;
+    }
+}
+
+/// One parallel lane of a node's property passes: a contiguous property
+/// range computed by a worker thread. All inputs are read-only for the
+/// duration of the thread; the outputs land in that lane's per-property
+/// scratch (disjoint from every other lane's).
+const SplitLaneJob = struct {
+    tree_samples: *const TreeSamples,
+    rtoks: []const []const ResidualToken,
+    counts: []const i32,
+    tot_extra_bits: []const usize,
+    sample_counts: []const u16,
+    begin: usize,
+    end: usize,
+    max_symbols: usize,
+    num_predictors: usize,
+    node_predictor: Predictor,
+    change_pred_penalty: f32,
+    scratch: []PropScratch,
+    prop_lo: usize,
+    prop_hi: usize,
+};
+
+fn splitLaneWorker(job: *SplitLaneJob) void {
+    for (job.prop_lo..job.prop_hi) |prop| {
+        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop]);
+    }
+}
+
 /// Port of `FindBestSplit` — greedy tree construction over the collected samples.
 pub fn findBestSplit(
     gpa: Allocator,
@@ -1266,44 +1490,64 @@ pub fn findBestSplit(
     const num_predictors = tree_samples.numPredictors();
     const num_properties = tree_samples.numProperties();
 
-    // Scratch buffers reused across all nodes of the greedy construction.
-    // The algorithm re-zeroes every entry it depends on at exactly the same
-    // points as the original per-node allocations did (count_increase /
-    // extra_bits_increase are fully consumed — every used row plus the
-    // last_used row is zeroed during the sweep — so they re-enter each
-    // property pass all-zero, as a fresh allocation would be), which keeps
-    // every split decision bit-identical while removing one allocation and
-    // memset storm per tree node.
-    const CostInfo = struct {
-        cost: f32 = std.math.floatMax(f32),
-        extra_cost: f32 = 0,
-        pred: Predictor = .zero,
-
-        fn total(self: *const @This()) f32 {
-            return self.cost + self.extra_cost;
+    // Per-property scratch (see PropScratch): allocated once for the
+    // whole greedy construction at the root node's bounds and reused by
+    // every node's property passes — sequential or threaded lane, the
+    // same buffers, the same zeroing discipline, the same decisions.
+    // (This replaces the node-shared ArrayLists of the original port,
+    // whose lazy resize/memset storm is gone along with the sharing.)
+    var scratch = try gpa.alloc(PropScratch, num_properties);
+    defer {
+        for (scratch) |*s| freePropScratch(gpa, s);
+        gpa.free(scratch);
+    }
+    for (scratch) |*s| s.* = .{};
+    {
+        var root_max_symbols: usize = 1;
+        for (0..num_predictors) |pred| {
+            for (tree_samples.rTokens(pred)) |rt| {
+                const t: usize = @as(usize, rt.tok) + 1;
+                if (t > root_max_symbols) root_max_symbols = t;
+            }
         }
-    };
+        for (scratch, 0..) |*s, prop| {
+            const prop_size = tree_samples.numPropertyValues(prop);
+            s.count_increase = try gpa.alloc(i32, prop_size * root_max_symbols);
+            @memset(s.count_increase, 0);
+            s.extra_bits_increase = try gpa.alloc(usize, prop_size);
+            @memset(s.extra_bits_increase, 0);
+            s.prop_value_used_count = try gpa.alloc(i32, prop_size);
+            @memset(s.prop_value_used_count, 0);
+            s.costs_l = try gpa.alloc(CostInfo, prop_size);
+            s.costs_r = try gpa.alloc(CostInfo, prop_size);
+            s.counts_above = try gpa.alloc(i32, root_max_symbols);
+            s.counts_below = try gpa.alloc(i32, root_max_symbols);
+        }
+    }
+
+    // Node bookkeeping buffers (counts of the node's own token range).
     var counts_buf: std.ArrayList(i32) = .empty;
     defer counts_buf.deinit(gpa);
     var tot_extra_buf: std.ArrayList(usize) = .empty;
     defer tot_extra_buf.deinit(gpa);
-    var prop_value_used_count: std.ArrayList(i32) = .empty;
-    defer prop_value_used_count.deinit(gpa);
-    var count_increase: std.ArrayList(i32) = .empty;
-    defer count_increase.deinit(gpa);
-    var extra_bits_increase: std.ArrayList(usize) = .empty;
-    defer extra_bits_increase.deinit(gpa);
-    var costs_l: std.ArrayList(CostInfo) = .empty;
-    defer costs_l.deinit(gpa);
-    var costs_r: std.ArrayList(CostInfo) = .empty;
-    defer costs_r.deinit(gpa);
-    var counts_above_buf: std.ArrayList(i32) = .empty;
-    defer counts_above_buf.deinit(gpa);
-    var counts_below_buf: std.ArrayList(i32) = .empty;
-    defer counts_below_buf.deinit(gpa);
     // The per-sample multiplicity / property columns, hoisted out of the
     // per-node passes (single indirection instead of double).
     const sample_counts = tree_samples.sample_counts.items;
+
+    // Property lanes: the per-property fill+sweep of one node are pure
+    // functions of the node's read-only columns, so big nodes distribute
+    // the properties over `n_lanes` contiguous ranges — one runs in this
+    // thread, the others in spawned threads joined before the sequential
+    // fold. Every lane writes only its own per-property scratch, so the
+    // computed costs — and therefore the tree, and the whole bitstream —
+    // are exactly the sequential form's; only wall time differs.
+    // `--timing` keeps the sequential form so the per-phase profile and
+    // the fill trace stay single-threaded and additive.
+    const kSplitLaneMinRange: usize = 8192;
+    const kMaxSplitLanes: usize = 4;
+    const cpu_hint: usize = std.Thread.getCpuCount() catch 1;
+    const n_lanes: usize = @min(@min(num_properties, @max(1, cpu_hint)), kMaxSplitLanes);
+    const lanes_possible = !timing and num_properties >= 2 and n_lanes >= 2;
 
     while (nodes.items.len > 0) {
         if (timing) stat_nodes += 1;
@@ -1411,172 +1655,80 @@ pub fn findBestSplit(
             }
         }
 
-        if (best != &forced_split) {
+        if (best != &forced_split and base_bits > threshold) {
             const change_pred_penalty: f32 = 800.0 / (100.0 + threshold);
-            for (0..num_properties) |prop| {
-                if (!(base_bits > threshold)) break;
-                costs_l.clearRetainingCapacity();
-                costs_r.clearRetainingCapacity();
-                const prop_size = tree_samples.numPropertyValues(prop);
 
-                prop_value_used_count.clearRetainingCapacity();
-                try prop_value_used_count.resize(gpa, prop_size);
-                @memset(prop_value_used_count.items, 0);
-
-                var first_used: usize = prop_size;
-                var last_used: usize = 0;
-
-                var hist_t0: u64 = 0;
-                if (timing) hist_t0 = monoNs();
-                if (prop < tree_samples.numStaticProps()) {
-                    const prop_vals = tree_samples.static_props[prop].items;
-                    for (prop_vals[begin..end]) |p| {
-                        prop_value_used_count.items[p] += 1;
-                        last_used = @max(last_used, p);
-                        first_used = @min(first_used, p);
-                    }
-                } else {
-                    const prop_idx = prop - tree_samples.numStaticProps();
-                    const prop_vals = tree_samples.props.items[prop_idx].items;
-                    for (prop_vals[begin..end]) |p| {
-                        prop_value_used_count.items[p] += 1;
-                        last_used = @max(last_used, p);
-                        first_used = @min(first_used, p);
-                    }
-                }
-                if (timing) stat_hist_ns += monoNs() - hist_t0;
-                // A single-distinct-value skip (fu == lu: fill + sweep do
-                // no observable work) was measured here and *regressed* the
-                // phase by ~20% — the extra back-edge defeats the
-                // straight-line codegen of the property loop — so the
-                // original control flow is kept.
-
-                // Same grow-and-zero semantics as per-node fresh
-                // allocations; both buffers re-enter each pass all-zero
-                // (used rows are zeroed during the sweep and the
-                // last_used row right after it).
-                if (extra_bits_increase.items.len < prop_size or
-                    count_increase.items.len < prop_size * max_symbols)
+            // Phase (a+b): per-property histogram + fill + sweep, into the
+            // per-property scratch. Big nodes run the properties on lanes
+            // (bit-exact — see the PropScratch/propFillSweep notes); small
+            // or profiled nodes run them inline.
+            if (lanes_possible and end - begin >= kSplitLaneMinRange) {
+                var jobs: [kMaxSplitLanes]SplitLaneJob = undefined;
+                var threads: [kMaxSplitLanes]std.Thread = undefined;
+                var spawned: usize = 0;
+                var n_lanes_actual: usize = 0;
+                var failed: [kMaxSplitLanes]usize = undefined;
+                var n_failed: usize = 0;
+                const lane_size = (num_properties + n_lanes - 1) / n_lanes;
                 {
-                    try count_increase.resize(gpa, prop_size * max_symbols);
-                    @memset(count_increase.items, 0);
-                    try extra_bits_increase.resize(gpa, prop_size);
-                    @memset(extra_bits_increase.items, 0);
+                    var lo: usize = 0;
+                    while (lo < num_properties) : (lo += lane_size) {
+                        const hi = @min(num_properties, lo + lane_size);
+                        jobs[n_lanes_actual] = .{
+                            .tree_samples = tree_samples,
+                            .rtoks = &rtoks,
+                            .counts = counts,
+                            .tot_extra_bits = tot_extra_bits,
+                            .sample_counts = sample_counts,
+                            .begin = begin,
+                            .end = end,
+                            .max_symbols = max_symbols,
+                            .num_predictors = num_predictors,
+                            .node_predictor = tree.items[pos].predictor,
+                            .change_pred_penalty = change_pred_penalty,
+                            .scratch = scratch,
+                            .prop_lo = lo,
+                            .prop_hi = hi,
+                        };
+                        n_lanes_actual += 1;
+                    }
                 }
-
-                try costs_l.resize(gpa, last_used - first_used);
-                @memset(costs_l.items, CostInfo{});
-                try costs_r.resize(gpa, last_used - first_used);
-                @memset(costs_r.items, CostInfo{});
-
-                try counts_above_buf.resize(gpa, max_symbols);
-                try counts_below_buf.resize(gpa, max_symbols);
-                const counts_above = counts_above_buf.items;
-                const counts_below = counts_below_buf.items;
-
-                // For all predictors — the cost of each side of the split.
-                // (A fused all-predictors fill was tried here and measured
-                // slower: the 14 per-value scatter regions no longer fit
-                // L1/L2, so the per-predictor streaming fill wins.)
-                for (0..num_predictors) |pred| {
-                    if (timing) stat_fill_iters += end - begin;
-                    var fill_t0: u64 = 0;
-                    var sweep_t0: u64 = 0;
-                    if (timing) fill_t0 = monoNs();
-                    if (prop < tree_samples.numStaticProps()) {
-                        collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
-                    } else {
-                        const prop_idx = prop - tree_samples.numStaticProps();
-                        collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
-                    }
-                    if (timing) {
-                        stat_fill_ns += monoNs() - fill_t0;
-                        sweep_t0 = monoNs();
-                        if (traceOn()) recordFillCall(end - begin, prop_size, last_used - first_used + 1, max_symbols, monoNs() - fill_t0);
-                        if (traceOn()) {
-                            if (prop < tree_samples.numStaticProps()) {
-                                dumpFillCall(0, begin, end, max_symbols, prop_size, end - begin, num_predictors, tree_samples.static_props[prop].items, &.{}, rtoks[0..num_predictors], sample_counts);
-                            } else {
-                                const pdi = prop - tree_samples.numStaticProps();
-                                dumpFillCall(1, begin, end, max_symbols, prop_size, end - begin, num_predictors, &.{}, tree_samples.props.items[pdi].items, rtoks[0..num_predictors], sample_counts);
-                            }
-                        }
-                    }
-                    @memcpy(counts_above, counts[pred * max_symbols ..][0..max_symbols]);
-                    @memset(counts_below, 0);
-                    var extra_bits_below: usize = 0;
-                    // last_used is excluded: neither side is empty.
-                    var i = first_used;
-                    while (i < last_used) : (i += 1) {
-                        if (prop_value_used_count.items[i] == 0) continue;
-                        extra_bits_below += extra_bits_increase.items[i];
-                        extra_bits_increase.items[i] = 0;
-                        const row = count_increase.items[i * max_symbols ..][0..max_symbols];
-                        // 8-wide incremental update: above -= row, below +=
-                        // row, row = 0. Integer SIMD is exact, so the
-                        // resulting histograms match the scalar reference.
-                        var sym: usize = 0;
-                        while (sym + 8 <= max_symbols) : (sym += 8) {
-                            const inc: Vec8i = row[sym..][0..8].*;
-                            const ab: Vec8i = counts_above[sym..][0..8].*;
-                            const bl: Vec8i = counts_below[sym..][0..8].*;
-                            counts_above[sym..][0..8].* = ab -% inc;
-                            counts_below[sym..][0..8].* = bl +% inc;
-                            row[sym..][0..8].* = @as(Vec8i, @splat(0));
-                        }
-                        while (sym < max_symbols) : (sym += 1) {
-                            counts_above[sym] -= row[sym];
-                            counts_below[sym] += row[sym];
-                            row[sym] = 0;
-                        }
-                        if (timing) {
-                            stat_sweep_steps += 1;
-                            stat_estimate_calls += 2;
-                            stat_symbol_steps += 2 * max_symbols;
-                        }
-                        const rcost = estimateBits(counts_above, max_symbols) +
-                            @as(f32, @floatFromInt(tot_extra_bits[pred] - extra_bits_below));
-                        const lcost = estimateBits(counts_below, max_symbols) +
-                            @as(f32, @floatFromInt(extra_bits_below));
-                        var penalty: f32 = 0;
-                        // Do not discourage moving away from Weighted.
-                        if (tree_samples.predictorFromIndex(pred) != tree.items[pos].predictor and
-                            tree.items[pos].predictor != .weighted)
-                        {
-                            penalty = change_pred_penalty;
-                        }
-                        // On ties prefer Zero, penalize Weighted.
-                        if (tree_samples.predictorFromIndex(pred) == .weighted) {
-                            penalty += 1e-8;
-                        }
-                        if (tree_samples.predictorFromIndex(pred) == .zero) {
-                            penalty -= 1e-8;
-                        }
-                        if (rcost + penalty < costs_r.items[i - first_used].total()) {
-                            costs_r.items[i - first_used].cost = rcost;
-                            costs_r.items[i - first_used].extra_cost = penalty;
-                            costs_r.items[i - first_used].pred = tree_samples.predictorFromIndex(pred);
-                        }
-                        if (lcost + penalty < costs_l.items[i - first_used].total()) {
-                            costs_l.items[i - first_used].cost = lcost;
-                            costs_l.items[i - first_used].extra_cost = penalty;
-                            costs_l.items[i - first_used].pred = tree_samples.predictorFromIndex(pred);
-                        }
-                    }
-                    if (timing) stat_sweep_ns += monoNs() - sweep_t0;
+                for (1..n_lanes_actual) |lane| {
+                    threads[spawned] = std.Thread.spawn(.{}, splitLaneWorker, .{&jobs[lane]}) catch {
+                        failed[n_failed] = lane;
+                        n_failed += 1;
+                        continue;
+                    };
+                    spawned += 1;
                 }
-                // Find the split with the minimal sum of the side costs.
+                splitLaneWorker(&jobs[0]);
+                for (failed[0..n_failed]) |lane| splitLaneWorker(&jobs[lane]);
+                for (threads[0..spawned]) |t| t.join();
+            } else {
+                for (0..num_properties) |prop| {
+                    propFillSweep(tree_samples, &rtoks, counts, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop]);
+                }
+            }
+
+            // Phase (c): the sequential fold over every property's
+            // per-value costs into the shared best-split set — property
+            // order, tie-breaks and therefore the chosen splits are the
+            // original interleaved loop's exactly (the a+b phases are pure
+            // per-property and never read the best-split state).
+            for (0..num_properties) |prop| {
+                const s = &scratch[prop];
+                if (s.first_used >= s.last_used) continue;
                 var split = begin;
-                var i = first_used;
-                while (i < last_used) : (i += 1) {
-                    if (prop_value_used_count.items[i] == 0) continue;
-                    split += @intCast(prop_value_used_count.items[i]);
-                    const rcost = costs_r.items[i - first_used].cost;
-                    const lcost = costs_l.items[i - first_used].cost;
+                var i = s.first_used;
+                while (i < s.last_used) : (i += 1) {
+                    if (s.prop_value_used_count[i] == 0) continue;
+                    split += @intCast(s.prop_value_used_count[i]);
+                    const rcost = s.costs_r[i - s.first_used].cost;
+                    const lcost = s.costs_l[i - s.first_used].cost;
 
                     const uses_wp = tree_samples.propertyFromIndex(prop) == kWPProp or
-                        costs_l.items[i - first_used].pred == .weighted or
-                        costs_r.items[i - first_used].pred == .weighted;
+                        s.costs_l[i - s.first_used].pred == .weighted or
+                        s.costs_r[i - s.first_used].pred == .weighted;
                     const zero_entropy_side = rcost == 0 or lcost == 0;
 
                     const best_ref: *SplitInfo =
@@ -1589,16 +1741,10 @@ pub fn findBestSplit(
                         best_ref.val = @intCast(i);
                         best_ref.pos = split;
                         best_ref.lcost = lcost;
-                        best_ref.lpred = costs_l.items[i - first_used].pred;
+                        best_ref.lpred = s.costs_l[i - s.first_used].pred;
                         best_ref.rcost = rcost;
-                        best_ref.rpred = costs_r.items[i - first_used].pred;
+                        best_ref.rpred = s.costs_r[i - s.first_used].pred;
                     }
-                }
-                // Cleanup for last_used (the row the fill wrote but the
-                // sweep never consumed).
-                extra_bits_increase.items[last_used] = 0;
-                for (0..max_symbols) |sym| {
-                    count_increase.items[last_used * max_symbols + sym] = 0;
                 }
             }
 
