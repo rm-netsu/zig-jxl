@@ -1022,7 +1022,32 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
 /// Port of `CollectExtraBitsIncrease<S>` — slice-based fast form: the
 /// multiplicity and property columns are passed as plain slices so the
 /// per-sample pass walks contiguous arrays.
-fn collectExtraBitsIncreaseStatic(
+///
+/// Split-phase profile note (VSTaraLickSkchHD, e7, ReleaseFast, 3.2 GHz):
+/// the scatter destination is L1-resident for every fill call of the
+/// corpus (used rows × max_symbols ≤ 16 KB), and the loop runs at
+/// ~11.5 cycles per sample. That floor was probed with five measured
+/// alternatives, all of which LOST against this plain loop and are
+/// recorded here so they are not retried:
+///   - software prefetch of the RMW line (rw=.write, D=32): ±0%; the
+///     destination is already L1, there is no latency to hide;
+///   - run accumulation in registers (flush at (p, tok) boundaries):
+///     +55% — (p, tok) runs average 1.36 samples, so the flush path runs
+///     at 73% of samples on an unpredictable branch;
+///   - register accumulation of the extra-bits RMW only (p runs average
+///     10 455 samples, the branch is ~free): +5%, still no win — the
+///     ebi RMW hides behind the count_increase RMW;
+///   - parity double-buffering (two interleaved tables to break
+///     store-forward chains): +4% — chains are not the limiter;
+///   - fusing predictors into one pass (14 tables): ×2.4 slower; even
+///     groups of 2 (×1.5) lose — each extra rt-token stream + scatter
+///     region costs more than the redundant (p, cnt) loads it saves.
+/// The phase timers (`--timing`) and the bucket trace print the live
+/// numbers if this is ever revisited. Both fills are `noinline` on
+/// purpose: this loop is layout-sensitive, and an inlined copy inside
+/// findBestSplit measured 33% slower once the phase timers were added
+/// around the call site (identical instructions, different placement).
+noinline fn collectExtraBitsIncreaseStatic(
     sample_counts: []const u16,
     static_prop_vals: []const u32,
     rtokens: []const ResidualToken,
@@ -1043,7 +1068,9 @@ fn collectExtraBitsIncreaseStatic(
     }
 }
 
-fn collectExtraBitsIncreaseNonStatic(
+/// Non-static-property twin of the Static fill above (`u8` column); see
+/// the profile note there.
+noinline fn collectExtraBitsIncreaseNonStatic(
     sample_counts: []const u16,
     nonstatic_prop_vals: []const u8,
     rtokens: []const ResidualToken,
@@ -1059,7 +1086,7 @@ fn collectExtraBitsIncreaseNonStatic(
         const p = nonstatic_prop_vals[idx];
         const sym: usize = rt.tok;
         const ebi: usize = @as(usize, rt.nbits) * cnt;
-        count_increase[p * max_symbols + sym] += @intCast(cnt);
+        count_increase[@as(usize, p) * max_symbols + sym] += @intCast(cnt);
         extra_bits_increase[p] += ebi;
     }
 }
@@ -1074,16 +1101,141 @@ var stat_estimate_calls: usize = 0;
 var stat_symbol_steps: usize = 0;
 var stat_sample_passes: usize = 0;
 var stat_fill_iters: usize = 0;
+var dump_pending: bool = true;
+// Phase wall-clock accumulators (CLOCK_MONOTONIC), development aid only.
+var stat_hist_ns: u64 = 0;
+var stat_fill_ns: u64 = 0;
+var stat_sweep_ns: u64 = 0;
+
+// Fill-call tracing (active with `--timing`): time/iteration distribution
+// over the touched `count_increase` footprint, to attribute the scatter
+// cost to cache levels instead of guessing.
+fn traceOn() bool {
+    return timing;
+}
+
+const FillBucket = struct {
+    calls: usize = 0,
+    iters: usize = 0,
+    ns: u64 = 0,
+};
+var fill_buckets: [5]FillBucket = @splat(.{});
+
+fn fillBucketOf(touched_bytes: usize) usize {
+    if (touched_bytes < 16 * 1024) return 0; // fits L1 easily
+    if (touched_bytes < 48 * 1024) return 1; // L1 borderline
+    if (touched_bytes < 192 * 1024) return 2; // L2-class
+    if (touched_bytes < 768 * 1024) return 3; // L2 overflow / L3
+    return 4; // L3/DRAM
+}
+
+/// One-shot dump of a large fill call's input columns (offline
+/// micro-benchmarking aid). Layout: [7]usize header {variant, begin, end,
+/// max_symbols, prop_size, col_len, n_preds}, then the property column
+/// (u32 or u8 per variant), then n_preds ResidualToken columns, then the
+/// u16 counts column.
+fn dumpFillCall(
+    variant: u32, // 0 = static (u32 column), 1 = non-static (u8 column)
+    begin: usize,
+    end: usize,
+    max_symbols: usize,
+    prop_size: usize,
+    n: usize,
+    n_preds: usize,
+    prop_col_u32: []const u32,
+    prop_col_u8: []const u8,
+    rtoks: []const []const ResidualToken,
+    counts_col: []const u16,
+) void {
+    if (!dump_pending or n < 1_000_000) return;
+    dump_pending = false;
+    // Raw syscalls: no Io handle is threaded down to this depth, and this
+    // is a development aid only (mirrors the clock_gettime pattern above).
+    const fd = std.os.linux.open("/tmp/fill_dump.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (fd < 0) return;
+    defer _ = std.os.linux.close(@intCast(fd));
+    const W = struct {
+        fd: i32,
+        broken: bool = false,
+        fn put(w: *@This(), bytes: []const u8) void {
+            if (w.broken) return;
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const written = std.os.linux.write(@intCast(w.fd), bytes.ptr + off, bytes.len - off);
+                if (written < 0) {
+                    w.broken = true;
+                    return;
+                }
+                off += @intCast(written);
+            }
+        }
+    }{ .fd = @intCast(fd) };
+    var w = W;
+    const col_len = rtoks[0].len;
+    const hdr: [7]usize = .{ @as(usize, variant), begin, end, max_symbols, prop_size, col_len, n_preds };
+    w.put(std.mem.sliceAsBytes(&hdr));
+    if (variant == 0) {
+        w.put(std.mem.sliceAsBytes(prop_col_u32[0..@min(prop_col_u32.len, col_len)]));
+    } else {
+        w.put(prop_col_u8[0..@min(prop_col_u8.len, col_len)]);
+    }
+    for (rtoks[0..n_preds]) |rc| w.put(std.mem.sliceAsBytes(rc[0..@min(rc.len, col_len)]));
+    w.put(std.mem.sliceAsBytes(counts_col[0..@min(counts_col.len, col_len)]));
+    std.debug.print("[trace] dumped fill call: variant={d} n={d} ps={d} ms={d} preds={d} -> /tmp/fill_dump.bin\n", .{ variant, n, prop_size, max_symbols, n_preds });
+}
+
+fn recordFillCall(
+    n: usize,
+    prop_size: usize,
+    rows_used: usize,
+    max_symbols: usize,
+    elapsed_ns: u64,
+) void {
+    const touched = rows_used * max_symbols * 4;
+    const b = fillBucketOf(touched);
+    fill_buckets[b].calls += 1;
+    fill_buckets[b].iters += n;
+    fill_buckets[b].ns += elapsed_ns;
+    if (elapsed_ns >= 200_000) {
+        std.debug.print("[trace] fill n={d} ps={d} rows={d} ms={d} tbl={d}KB el={d}ms\n", .{ n, prop_size, rows_used, max_symbols, touched / 1024, elapsed_ns / std.time.ns_per_ms });
+    }
+}
+
+fn monoNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
 
 fn printSplitStats() void {
     if (!timing) return;
-    std.debug.print("[timing] split: nodes={d} sweep_steps={d} estimate_bits_calls={d} symbol_steps={d} sample_passes={d} fill_iters={d}\n", .{ stat_nodes, stat_sweep_steps, stat_estimate_calls, stat_symbol_steps, stat_sample_passes, stat_fill_iters });
+    const ms = struct {
+        fn f(ns: u64) u64 {
+            return ns / std.time.ns_per_ms;
+        }
+    }.f;
+    std.debug.print("[timing] split: nodes={d} fill_iters={d} fill_ms={d} sweep_steps={d} symbol_steps={d} sweep_ms={d} hist_ms={d} sample_passes={d}\n", .{ stat_nodes, stat_fill_iters, ms(stat_fill_ns), stat_sweep_steps, stat_symbol_steps, ms(stat_sweep_ns), ms(stat_hist_ns), stat_sample_passes });
+    if (traceOn()) {
+        const labels = [5][]const u8{ "<16KB  ", "16-48KB", "48-192 ", "192-768", ">=768KB" };
+        for (labels, 0..) |label, b| {
+            const fb = fill_buckets[b];
+            if (fb.calls == 0) continue;
+            std.debug.print("[trace] bucket {s}: calls={d} iters={d} ms={d} ns/iter={d}\n", .{ label, fb.calls, fb.iters, ms(fb.ns), if (fb.iters == 0) 0 else fb.ns / fb.iters });
+        }
+        for (&fill_buckets) |*fb| fb.* = .{};
+    }
+    std.debug.print("[timing] split: estimate_bits_calls={d} rest_ms={d}\n", .{ stat_estimate_calls, 0 });
     stat_nodes = 0;
     stat_sweep_steps = 0;
     stat_estimate_calls = 0;
     stat_symbol_steps = 0;
     stat_sample_passes = 0;
     stat_fill_iters = 0;
+    stat_hist_ns = 0;
+    stat_fill_ns = 0;
+    stat_sweep_ns = 0;
+    // dump_pending is NOT reset: one dump per process (an animation with
+    // hundreds of frames must not write hundreds of 68 MB dumps to /tmp).
 }
 
 /// Port of `FindBestSplit` — greedy tree construction over the collected samples.
@@ -1274,6 +1426,8 @@ pub fn findBestSplit(
                 var first_used: usize = prop_size;
                 var last_used: usize = 0;
 
+                var hist_t0: u64 = 0;
+                if (timing) hist_t0 = monoNs();
                 if (prop < tree_samples.numStaticProps()) {
                     const prop_vals = tree_samples.static_props[prop].items;
                     for (prop_vals[begin..end]) |p| {
@@ -1290,6 +1444,7 @@ pub fn findBestSplit(
                         first_used = @min(first_used, p);
                     }
                 }
+                if (timing) stat_hist_ns += monoNs() - hist_t0;
                 // A single-distinct-value skip (fu == lu: fill + sweep do
                 // no observable work) was measured here and *regressed* the
                 // phase by ~20% — the extra back-edge defeats the
@@ -1325,11 +1480,27 @@ pub fn findBestSplit(
                 // L1/L2, so the per-predictor streaming fill wins.)
                 for (0..num_predictors) |pred| {
                     if (timing) stat_fill_iters += end - begin;
+                    var fill_t0: u64 = 0;
+                    var sweep_t0: u64 = 0;
+                    if (timing) fill_t0 = monoNs();
                     if (prop < tree_samples.numStaticProps()) {
                         collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
                     } else {
                         const prop_idx = prop - tree_samples.numStaticProps();
                         collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], count_increase.items, extra_bits_increase.items, begin, end, max_symbols);
+                    }
+                    if (timing) {
+                        stat_fill_ns += monoNs() - fill_t0;
+                        sweep_t0 = monoNs();
+                        if (traceOn()) recordFillCall(end - begin, prop_size, last_used - first_used + 1, max_symbols, monoNs() - fill_t0);
+                        if (traceOn()) {
+                            if (prop < tree_samples.numStaticProps()) {
+                                dumpFillCall(0, begin, end, max_symbols, prop_size, end - begin, num_predictors, tree_samples.static_props[prop].items, &.{}, rtoks[0..num_predictors], sample_counts);
+                            } else {
+                                const pdi = prop - tree_samples.numStaticProps();
+                                dumpFillCall(1, begin, end, max_symbols, prop_size, end - begin, num_predictors, &.{}, tree_samples.props.items[pdi].items, rtoks[0..num_predictors], sample_counts);
+                            }
+                        }
                     }
                     @memcpy(counts_above, counts[pred * max_symbols ..][0..max_symbols]);
                     @memset(counts_below, 0);
@@ -1392,6 +1563,7 @@ pub fn findBestSplit(
                             costs_l.items[i - first_used].pred = tree_samples.predictorFromIndex(pred);
                         }
                     }
+                    if (timing) stat_sweep_ns += monoNs() - sweep_t0;
                 }
                 // Find the split with the minimal sum of the side costs.
                 var split = begin;

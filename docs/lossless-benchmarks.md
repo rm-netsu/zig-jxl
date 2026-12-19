@@ -56,15 +56,15 @@ section below; e7 is the current default):
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 28d9c7a7… | photo RGBA | 5,410,279 | 2,386,238 | 2,398,103 | 2,292,118 | 2,263,972 | 2,211,785 | 2,257,458 |
 | 6af6ce44… | photo RGBA | 8,735,096 | 5,287,286 | 5,124,281 | 5,259,074 | 5,018,048 | 5,014,882 | 5,017,346 |
-| (sample A) | art RGB | 1,813,405 | 1,108,011 | 1,091,864 | 1,063,590 | 1,012,488 | 1,011,606 | 1,010,208 |
-| (sample B) | web art RGBA | 140,387 | 81,083 | 71,442 | 75,700 | 63,059 | 63,192 | 62,653 |
+| VSTaraLickSkchHD | art RGB | 1,813,405 | 1,108,011 | 1,091,864 | 1,063,590 | 1,012,488 | 1,011,606 | 1,010,208 |
+| araYayWEB | web art RGBA | 140,387 | 81,083 | 71,442 | 75,700 | 63,059 | 63,192 | 62,653 |
 | fdff4b67… | art RGBA | 349,759 | 183,968 | 173,685 | 180,181 | 168,197 | 165,989 | 167,623 |
-| (sample C) | art RGB | 3,671,974 | 2,413,032 | 2,371,310 | 2,297,640 | 2,192,388 | 2,195,330 | 2,192,453 |
-| (sample D) | art RGB | 3,330,507 | 2,224,374 | 2,148,712 | 2,143,098 | 2,065,334 | 2,029,292 | 2,056,221 |
+| kesisDinnerHD | art RGB | 3,671,974 | 2,413,032 | 2,371,310 | 2,297,640 | 2,192,388 | 2,195,330 | 2,192,453 |
+| marleyHD | art RGB | 3,330,507 | 2,224,374 | 2,148,712 | 2,143,098 | 2,065,334 | 2,029,292 | 2,056,221 |
 
 ¹ measured with full-pixel tree training (`--nb-repeats 1` behavior);
-spot re-measurement on the current binary: (sample B) 63,059,
-fdff4b67… 168,197, (sample A) 1,012,720 — within −0.2%…+1.3%
+spot re-measurement on the current binary: araYayWEB 63,059,
+fdff4b67… 168,197, VSTaraLickSkchHD 1,012,720 — within −0.2%…+1.3%
 of the tabled values (the b05ea7c run predates the final predictor-set
 policy details).
 
@@ -87,11 +87,11 @@ on the multi-megapixel images):
 |---|---:|---:|---:|---:|
 | 28d9c7a7… | 6.3 s | 123.1 s | 256.0 s | 793.0 s |
 | 6af6ce44… | 9.7 s | 292.0 s | 215.7 s | 649.3 s |
-| (sample A) | 3.5 s | 66.6 s | 128.8 s | 454.3 s |
-| (sample B) | 0.4 s | 3.9 s | 14.1 s | 47.5 s |
+| VSTaraLickSkchHD | 3.5 s | 66.6 s | 128.8 s | 454.3 s |
+| araYayWEB | 0.4 s | 3.9 s | 14.1 s | 47.5 s |
 | fdff4b67… | 1.0 s | 8.8 s | 29.0 s | 85.5 s |
-| (sample C) | 7.4 s | 175.6 s | 295.1 s | 840.1 s |
-| (sample D) | 6.3 s | 129.6 s | 317.1 s | 808.6 s |
+| kesisDinnerHD | 7.4 s | 175.6 s | 295.1 s | 840.1 s |
+| marleyHD | 6.3 s | 129.6 s | 317.1 s | 808.6 s |
 
 ## Why zig-jxl beats cjxl at effort 7
 
@@ -151,7 +151,7 @@ cjxl's own 50% training sample:
   produce identical files for both encoders (verified), so the patch
   machinery is ratio-neutral here.
 - cjxl `-e 8` and zig-jxl `-e 8` sit between the e7 and e9 rows
-  (measured zig-jxl e8: (sample B) 64,768 and fdff4b67… 169,819 —
+  (measured zig-jxl e8: araYayWEB 64,768 and fdff4b67… 169,819 —
   2-6% below e7 at 4x e7's time) and are omitted from the table for
   space.
 
@@ -173,11 +173,11 @@ host — compare rows within a table, not across tables):
 |---|---|---:|---:|---:|---:|---:|
 | 28d9c7a7… | photo RGBA | 112.2 s | 61.2 s | 1.83x | 589 MB | 520 MB |
 | 6af6ce44… | photo RGBA | 163.9 s | 88.8 s | 1.85x | 679 MB | 628 MB |
-| (sample A) | art | 50.5 s | 27.6 s | 1.83x | 330 MB | 271 MB |
-| (sample B) | web art | 2.90 s | 1.66 s | 1.75x | 55 MB | 48 MB |
+| VSTaraLickSkchHD | art | 50.5 s | 27.6 s | 1.83x | 330 MB | 271 MB |
+| araYayWEB | web art | 2.90 s | 1.66 s | 1.75x | 55 MB | 48 MB |
 | fdff4b67… | art | 6.64 s | 3.80 s | 1.75x | 98 MB | 87 MB |
-| (sample C) | art | 130.3 s | 70.6 s | 1.85x | 680 MB | 585 MB |
-| (sample D) | art | 98.1 s | 53.6 s | 1.83x | 619 MB | 540 MB |
+| kesisDinnerHD | art | 130.3 s | 70.6 s | 1.85x | 680 MB | 585 MB |
+| marleyHD | art | 98.1 s | 53.6 s | 1.83x | 619 MB | 540 MB |
 | **total** | | **564.6 s** | **306.7 s** | **1.84x** | | |
 
 Decode is unchanged (~2.0-2.7 s per multi-megapixel image, equal to the
@@ -220,11 +220,11 @@ Default effort 7, same machine and method as the previous table (the
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 28d9c7a7… | photo RGBA | 60.2 s | 36.6 s | 1.64x | 526 MB | 521 MB | 2,358,742 | 2,398,103 |
 | 6af6ce44… | photo RGBA | 87.3 s | 52.1 s | 1.68x | 617 MB | 528 MB | 5,115,651 | 5,124,281 |
-| (sample A) | art | 27.6 s | 17.3 s | 1.60x | 275 MB | 271 MB | 1,070,423 | 1,091,864 |
-| (sample B) | web art | 1.69 s | 1.14 s | 1.48x | 47 MB | 49 MB | 69,097 | 71,442 |
+| VSTaraLickSkchHD | art | 27.6 s | 17.3 s | 1.60x | 275 MB | 271 MB | 1,070,423 | 1,091,864 |
+| araYayWEB | web art | 1.69 s | 1.14 s | 1.48x | 47 MB | 49 MB | 69,097 | 71,442 |
 | fdff4b67… | art | 3.88 s | 2.72 s | 1.42x | 87 MB | 88 MB | 173,885 | 173,685 |
-| (sample C) | art | 71.0 s | 41.9 s | 1.69x | 584 MB | 528 MB | 2,335,110 | 2,371,310 |
-| (sample D) | art | 53.1 s | 32.4 s | 1.64x | 537 MB | 541 MB | 2,147,265 | 2,148,712 |
+| kesisDinnerHD | art | 71.0 s | 41.9 s | 1.69x | 584 MB | 528 MB | 2,335,110 | 2,371,310 |
+| marleyHD | art | 53.1 s | 32.4 s | 1.64x | 537 MB | 541 MB | 2,147,265 | 2,148,712 |
 | **total** | 7 images | **304.8 s** | **184.2 s** | **1.65x** | | | **13,270,173** | **13,432,397** |
 
 - **Time/CPU**: 1.65x corpus total (CPU = wall throughout, so −40% CPU
@@ -246,11 +246,11 @@ Default effort 7, same machine and method as the previous table (the
 |---|---:|---:|---:|---:|
 | 28d9c7a7… | 2,272,507 | 2,211,785 | 2,292,118 | −0.9% |
 | 6af6ce44… | 5,021,056 | 5,014,882 | 5,259,074 | −4.5% |
-| (sample A) | 1,025,127 | 1,011,606 | 1,063,590 | −3.6% |
-| (sample B) | 64,450 | 63,192 | 75,700 | −14.9% |
+| VSTaraLickSkchHD | 1,025,127 | 1,011,606 | 1,063,590 | −3.6% |
+| araYayWEB | 64,450 | 63,192 | 75,700 | −14.9% |
 | fdff4b67… | 168,582 | 165,989 | 180,181 | −6.4% |
-| (sample C) | 2,220,276 | 2,195,330 | 2,297,640 | −3.4% |
-| (sample D) | 2,061,128 | 2,029,292 | 2,143,098 | −3.8% |
+| kesisDinnerHD | 2,220,276 | 2,195,330 | 2,297,640 | −3.4% |
+| marleyHD | 2,061,128 | 2,029,292 | 2,143,098 | −3.8% |
 | **total** | **12,833,126** | **12,783,486** | **13,311,401** | **−3.6%** (−5.4% mean) |
 
   Sampling at effort 9 costs +0.39% corpus total over full training
@@ -262,3 +262,59 @@ The remaining gap to cjxl's encode speed at effort 7 is the deliberate
 14-predictor Variable search (cjxl trains 2 predictors at e7): per
 split sweep, ~7x the candidate work, bought back as the ratio edge
 documented above.
+
+## MA-tree training: the split-phase profile round
+
+The sampling round left `FindBestSplit` at ~70% of the default-effort
+encode but treated it as one block. This round split it into its three
+phases and measured each (`--timing` now prints per-phase wall time, the
+call volume, and a footprint-bucket trace; a one-shot `/tmp/fill_dump.bin`
+dev dump of a large fill call's input columns feeds the offline
+micro-benchmark in `scripts/fill_bench.zig`). Effort 7 on
+VSTaraLickSkchHD (1,666×2,347, ReleaseFast, 3.2 GHz):
+
+| phase | time | notes |
+|---|---:|---|
+| gather_tree_data | 1.55 s | sampling-gated property + 14-predictor pass |
+| fill (`CollectExtraBitsIncrease`) | 10.1 s | 2.76 G scatter iterations, 98 calls per node |
+| node setup (max_symbols + initial counts) | ~1.6 s | 0.79 G streaming iterations |
+| sweep + property histogram | 1.2 s | 4.95 M sweep steps, 0.55 G symbol steps |
+| tokenize (streams) | 0.67 s | |
+| **total encode** | **17.2 s** | fill = 59% of the total |
+
+The fill runs at ~3.6 ns per sample (~11.5 cycles). The bucket trace
+settles the old "cache-friendly fill" TODO: **every** fill call of the
+corpus touches ≤ 16 KB — used-rows × max_symbols ≤ 4K i32 — so the
+scatter destination is already L1-resident and there is no cache level
+to friend. Five restructures were then built and measured against the
+plain loop, and all five lost (full numbers in the
+`CollectExtraBitsIncrease` profile note in `ma_encode.zig`):
+
+- software prefetch of the RMW line: ±0% (nothing to hide);
+- run accumulation in registers: +55% — (p, tok) runs average 1.36
+  samples (the dedup'd stream keeps tok changing), so the flush path
+  executes at 73% of samples on an unpredictable branch;
+- registerizing only the `extra_bits` RMW (p runs average 10,455
+  samples — the branch is free): +5% — the second RMW already hides
+  behind the first;
+- parity double-buffering against store-forward chains: +4% — chains
+  are not the limiter;
+- fusing predictors into one pass: ×2.4 (all 14) to ×1.5 (groups of
+  2) — each extra token stream + scatter region costs more than the
+  redundant (p, count) loads it saves.
+
+Conclusion: the fill is at this machine's floor for the per-sample
+RMW shape; the only lever that moves it is the sample count, which the
+sampling round already pulled (`--nb-repeats`).
+
+One hardening did land: the fills are `noinline` now. While adding the
+phase timers, the inlined copy inside `findBestSplit` lost 33% to code
+placement alone (identical instructions, different layout) — the loop
+is that placement-sensitive, so it is pinned out-of-line and the
+sensitivity is documented at the definition.
+
+Corpus check after this round (same method as the sampling table):
+183.4 s total at effort 7 (was 184.2 s — parity within noise), peak
+RSS within ±2 MB, sizes and bitstream byte-identical to the sampling
+round (cmp-verified per image). The golden corpus was regenerated: the
+previous files predated the sampling round and are superseded by it.

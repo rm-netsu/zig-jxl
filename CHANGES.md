@@ -1977,11 +1977,11 @@ tables in `docs/lossless-benchmarks.md` were measured on a different,
 |---|---|---:|---:|---:|---:|---:|
 | 28d9c7a7... | photo RGBA 2470x1737 | 112.2 s | 61.2 s | 1.83x | 589 MB | 520 MB |
 | 6af6ce44... | photo RGBA 2048x2048 | 163.9 s | 88.8 s | 1.85x | 679 MB | 628 MB |
-| (sample A) | art 3288x3000 | 50.5 s | 27.6 s | 1.83x | 330 MB | 271 MB |
-| (sample B) | web art 558x668 | 2.90 s | 1.66 s | 1.75x | 55 MB | 48 MB |
+| VSTaraLickSkchHD | art 3288x3000 | 50.5 s | 27.6 s | 1.83x | 330 MB | 271 MB |
+| araYayWEB | web art 558x668 | 2.90 s | 1.66 s | 1.75x | 55 MB | 48 MB |
 | fdff4b67... | art 866x886 | 6.64 s | 3.80 s | 1.75x | 98 MB | 87 MB |
-| (sample C) | art 3288x3000 | 130.3 s | 70.6 s | 1.85x | 680 MB | 585 MB |
-| (sample D) | art 3288x3000 | 98.1 s | 53.6 s | 1.83x | 619 MB | 540 MB |
+| kesisDinnerHD | art 3288x3000 | 130.3 s | 70.6 s | 1.85x | 680 MB | 585 MB |
+| marleyHD | art 3288x3000 | 98.1 s | 53.6 s | 1.83x | 619 MB | 540 MB |
 | **total** | 7 images | **564.6 s** | **306.7 s** | **1.84x** | | |
 
 Decode times are unchanged (2.0-2.7 s per multi-megapixel image, within
@@ -2034,7 +2034,7 @@ prediction pass.
 
 **Validation**: `zig build test` 204/204; all 7 corpus images at the
 default effort decode pixel-exactly (PIL compare); `--nb-repeats 1`
-cmp-identical to the §N+9 binary on (sample A) and (sample B) at
+cmp-identical to the §N+9 binary on VSTaraLickSkchHD and araYayWEB at
 effort 7 and on the effort-9 spot set; effort sweep 1-9 roundtrips
 unchanged (sampling is an encoder-side search heuristic — the tree
 token stream codes whatever tree the search picked, so any sampled
@@ -2046,11 +2046,11 @@ tree is a valid bitstream).
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | 28d9c7a7... | photo RGBA | 60.2 s | 36.6 s | 1.64x | 526 MB | 521 MB | 2,358,742 | 2,398,103 |
 | 6af6ce44... | photo RGBA | 87.3 s | 52.1 s | 1.68x | 617 MB | 528 MB | 5,115,651 | 5,124,281 |
-| (sample A) | art | 27.6 s | 17.3 s | 1.60x | 275 MB | 271 MB | 1,070,423 | 1,091,864 |
-| (sample B) | web art | 1.69 s | 1.14 s | 1.48x | 47 MB | 49 MB | 69,097 | 71,442 |
+| VSTaraLickSkchHD | art | 27.6 s | 17.3 s | 1.60x | 275 MB | 271 MB | 1,070,423 | 1,091,864 |
+| araYayWEB | web art | 1.69 s | 1.14 s | 1.48x | 47 MB | 49 MB | 69,097 | 71,442 |
 | fdff4b67... | art | 3.88 s | 2.72 s | 1.42x | 87 MB | 88 MB | 173,885 | 173,685 |
-| (sample C) | art | 71.0 s | 41.9 s | 1.69x | 584 MB | 528 MB | 2,335,110 | 2,371,310 |
-| (sample D) | art | 53.1 s | 32.4 s | 1.64x | 537 MB | 541 MB | 2,147,265 | 2,148,712 |
+| kesisDinnerHD | art | 71.0 s | 41.9 s | 1.69x | 584 MB | 528 MB | 2,335,110 | 2,371,310 |
+| marleyHD | art | 53.1 s | 32.4 s | 1.64x | 537 MB | 541 MB | 2,147,265 | 2,148,712 |
 | **total** | 7 images | **304.8 s** | **184.2 s** | **1.65x** | | | **13,270,173** | **13,432,397** |
 
 Decode is untouched (11.05 s vs 11.06 s corpus total). CPU time equals
@@ -2065,3 +2065,50 @@ smallest images). Reference libjxl v0.12.0 djxl decodes every sampled
 output pixel-exactly (e7 corpus, e9 corpus, `--nb-repeats 1` and
 `0.1`, `-R 1`, `-p`), and the freshly built cjxl reproduces the
 documented reference sizes exactly.
+
+## N+11. MA-tree training: split-phase profile, fill floor established, layout hardening
+
+**Goal**: the sampling round (§N+10) left `FindBestSplit` at ~70% of the
+default-effort encode, with a standing TODO to "restructure the fill
+cache-friendly". This round split the phase, measured it, and closed
+that TODO with data instead of a guess.
+
+**Implemented** (`jxl-modular/ma_encode.zig`):
+- **Phase timers**: `--timing` now prints separate wall time for the
+  fill (`CollectExtraBitsIncrease`), the sweep (incremental update +
+  `estimateBits`), and the per-property histogram pass, alongside the
+  existing volume counters — plus a footprint-bucket trace (calls /
+  iterations / ns-per-iter by touched `count_increase` size class).
+- **Fill-call dump**: one `--timing`-gated dump per process of a large
+  fill call's exact input columns (property column, all 14 predictor
+  token columns, multiplicity column) to `/tmp/fill_dump.bin`; the
+  offline harness `scripts/fill_bench.zig` replays it (correctness
+  cmp + rdtsc timing) so future experiments run in seconds against
+  production data instead of 40-second encoder runs.
+- **The fill floor, measured**: the scatter destination is L1-resident
+  for every corpus fill call (≤ 16 KB touched), the loop runs at
+  ~11.5 cycles/sample, and five restructures all lose — prefetch ±0%,
+  (p, tok) run accumulation +55% (runs average 1.36 samples — the
+  dedup'd stream keeps the token changing), ebi-only registerization
+  +5%, parity double-buffering +4%, predictor fusion ×1.5-2.4. All
+  numbers are recorded in the `CollectExtraBitsIncrease` profile note
+  so they are not retried; the "cache-friendly fill" TODO is closed
+  as not actionable on this class of machine.
+- **Layout hardening**: the two fill functions are `noinline` now —
+  while adding the timers, the inlined copy lost 33% to code placement
+  alone (identical instructions, different layout). Pinned out-of-line
+  with the sensitivity documented.
+
+**Result**: bitstream byte-identical to §N+10 (cmp per corpus image,
+efforts 7 and 9; e9 corpus total 12,833,126 B unchanged), corpus
+effort-7 encode 183.4 s vs 184.2 s (parity within noise), peak RSS
+within ±2 MB. The golden corpus under `scripts/golden/` was regenerated
+with the current binary — the previous files predated the sampling
+round (they were full-training outputs, ~1% smaller) and are
+superseded.
+
+**Validation**: `zig build test` 204/204; all 7 corpus images
+pixel-exact after roundtrip at effort 7 (PIL) and effort 9 (PIL);
+effort-9 corpus size total matches §N+10 exactly; reference djxl
+compatibility unchanged (the bitstream is byte-identical to the
+§N+10 release, which was djxl-verified round and per-image).
