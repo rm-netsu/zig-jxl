@@ -119,4 +119,8 @@ the palette options mirror cjxl's `--modular_palette_colors` /
 `--timing` prints the encoder's per-stage wall-clock times (channel setup,
 patch search, global transforms, per-group transforms, tree training +
 tokenization, entropy coding) to stderr — a development aid for profiling
-the lossless path.
+the lossless path. It also reports the process RSS high-water mark each
+time a stage raises it, and writes one `[mem] live at <stage>` line per
+stage (requested live bytes of the process, measured by a counting
+allocator) to `/tmp/zjxl-mem.log` — the attribution that peak-RSS
+numbers alone cannot give.

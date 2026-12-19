@@ -35,6 +35,8 @@ const patches_mod = @import("patches").dictionary;
 const fields_ext = @import("headers").fields_ext;
 const lossy_mod = @import("../vardct/lossy.zig");
 
+const memtrace = @import("memtrace.zig");
+
 const pixel_mod = @import("pixel.zig");
 
 const Allocator = std.mem.Allocator;
@@ -488,20 +490,19 @@ fn makeFixedTree(
 }
 
 // The MA-encoder Token and the entropy-library Token are the same
-// three-field struct; assert the layouts so the in-place view below can
-// never drift.
+// 8-byte {context, value} struct; assert the layouts so the in-place view
+// below can never drift.
 comptime {
     std.debug.assert(@sizeOf(Token) == @sizeOf(ANSToken));
     std.debug.assert(@alignOf(Token) == @alignOf(ANSToken));
-    std.debug.assert(@offsetOf(Token, "is_lz77_length") == @offsetOf(ANSToken, "is_lz77_length"));
     std.debug.assert(@offsetOf(Token, "context") == @offsetOf(ANSToken, "context"));
     std.debug.assert(@offsetOf(Token, "value") == @offsetOf(ANSToken, "value"));
 }
 
 /// Views a per-stream `Token` list as the entropy-library token type
 /// without copying — the token stream for a large image is the single
-/// biggest live allocation of the encode (one ~12-byte token per
-/// residual; a 100MP RGB photo carries ~300M of them), and the previous
+/// biggest live allocation of the encode (one 8-byte token per residual;
+/// a 100MP RGB photo carries ~300M of them), and the previous
 /// token-by-token conversion held a full duplicate in RAM while also
 /// memcpying it (both pure waste: the bitstream is identical).
 fn ansTokenView(list: *std.ArrayList(Token)) *std.ArrayList(ANSToken) {
@@ -1224,17 +1225,72 @@ const FrameEncoder = struct {
 
         // Tokenize every stream with the decoder-side tree and the stream's
         // own weighted-predictor header (the WP-mode search result).
+        //
+        // The streams tokenize independently — each writes its own token
+        // list, and the tree / images / WP headers are read-only — so the
+        // group streams run on lanes (min(4, cpus) workers over an atomic
+        // job index) with an unchanged per-stream token sequence: the
+        // output stays bit-identical by construction. `--timing` keeps the
+        // sequential form so the profile stays additive.
         {
             const t = stageStart();
             defer stageEnd("tokenize:streams", t);
-            var rss_stage: []const u8 = "tokenize:streams";
             try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
-            rss_stage = "tokenize:global_stream";
-            peakRssReport(rss_stage);
-            for (self.group_streams.items) |*gs| {
-                try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
-                rss_stage = "tokenize:group_stream";
-                peakRssReport(rss_stage);
+            peakRssReport("tokenize:global_stream");
+            if (timing or self.group_streams.items.len < 2) {
+                for (self.group_streams.items) |*gs| {
+                    try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+                }
+            } else {
+                const n_lanes = @min(@min(4, self.group_streams.items.len), std.Thread.getCpuCount() catch 1);
+                if (n_lanes <= 1) {
+                    for (self.group_streams.items) |*gs| {
+                        try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+                    }
+                } else {
+                    const TokenizeJob = struct {
+                        enc: *FrameEncoder,
+                        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+                        failed: ?anyerror = null,
+                        fn run(job: *@This()) void {
+                            while (true) {
+                                const i = job.next.fetchAdd(1, .monotonic);
+                                if (i >= job.enc.group_streams.items.len) return;
+                                const gs = &job.enc.group_streams.items[i];
+                                stream.encodeStreamTokens(job.enc.allocator, &gs.image, gs.stream_id, job.enc.fd.group_dim, job.enc.tree.items, &gs.wp_header, &job.enc.tokens.items[gs.stream_id]) catch |err| {
+                                    // Record the first failure; jobs keep draining
+                                    // so the join is clean.
+                                    if (job.failed == null) job.failed = err;
+                                    return;
+                                };
+                            }
+                        }
+                    };
+                    var job = TokenizeJob{ .enc = self };
+                    var threads: [3]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    for (1..n_lanes) |_| {
+                        threads[spawned] = std.Thread.spawn(.{}, TokenizeJob.run, .{&job}) catch {
+                            // Spawn failure: fall back to running this lane's
+                            // share inline after the loop.
+                            continue;
+                        };
+                        spawned += 1;
+                    }
+                    TokenizeJob.run(&job);
+                    for (threads[0..spawned]) |th| th.join();
+                    if (job.failed) |err| return err;
+                }
+            }
+            peakRssReport("tokenize:group_stream");
+            if (timing) {
+                var total_tokens: usize = 0;
+                var total_capacity: usize = 0;
+                for (self.tokens.items) |*tl| {
+                    total_tokens += tl.items.len;
+                    total_capacity += tl.capacity;
+                }
+                std.debug.print("[trace] stream tokens: {d} total (capacity {d})\n", .{ total_tokens, total_capacity });
             }
         }
 
@@ -1801,6 +1857,7 @@ var rss_hwm: usize = 0;
 fn stageEndRss(name: []const u8, t0: ?u64) void {
     stageEnd(name, t0);
     peakRssReport(name);
+    memtrace.report(name);
 }
 
 /// Builds metadata, frame header, channels, transforms, streams and tokens

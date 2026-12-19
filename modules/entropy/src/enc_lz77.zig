@@ -44,11 +44,11 @@ const SymbolCostEstimator = struct {
         const uint_config = HybridUintConfig.default;
         for (tokens) |stream| {
             for (stream.items) |token| {
-                const enc = if (token.is_lz77_length) &lz77.length_uint_config else &uint_config;
+                const enc = if (token.isLz77Length()) &lz77.length_uint_config else &uint_config;
                 const e = enc.encode(token.value);
                 var tok = e.token;
-                if (token.is_lz77_length) tok += lz77.min_symbol;
-                try builder.items[token.context].add(allocator, tok);
+                if (token.isLz77Length()) tok += lz77.min_symbol;
+                try builder.items[token.contextOf()].add(allocator, tok);
             }
         }
         var max_alphabet_size: usize = 0;
@@ -238,10 +238,10 @@ fn applyLZ77RLE(
                 continue;
             }
             // Output the LZ77 length.
-            try out.append(allocator, .{ .is_lz77_length = true, .context = in.items[i].context, .value = @intCast(lz77_len) });
+            try out.append(allocator, Token.initLz77(in.items[i].contextOf(), @intCast(lz77_len)));
             i += num_to_copy - 1;
             // Output the LZ77 copy distance.
-            try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = @intCast(distance_symbol) });
+            try out.append(allocator, Token.init(@intCast(lz77.nonserialized_distance_context), @intCast(distance_symbol)));
         }
         base += in.items.len;
     }
@@ -659,12 +659,12 @@ fn applyLZ77LZ77(
                 const cost = sym_cost.items[i + len] - sym_cost.items[i];
                 const lz77_len = len - lz77.min_length;
                 const lz77_cost = lenCostStatic(lz77_len) + distCostStatic(dist_symbol) +
-                    sce.addSymbolCost(out.items[out.items.len - 1].context);
+                    sce.addSymbolCost(out.items[out.items.len - 1].contextOf());
 
                 if (lz77_cost <= cost) {
                     out.items[out.items.len - 1].value = @intCast(len - lz77.min_length);
-                    out.items[out.items.len - 1].is_lz77_length = true;
-                    try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = @intCast(dist_symbol) });
+                    out.items[out.items.len - 1].setLz77Length();
+                    try out.append(allocator, Token.init(@intCast(lz77.nonserialized_distance_context), @intCast(dist_symbol)));
                     bit_decrease += cost - lz77_cost;
                 } else {
                     // LZ77 match ignored, and symbol already pushed. Push all
@@ -841,13 +841,13 @@ fn applyLZ77Optimal(
             const is_lz77_length = prefix_costs[pos].dist_symbol != 0;
             if (is_lz77_length) {
                 const dist_symbol = prefix_costs[pos].dist_symbol - 1;
-                try out.append(allocator, .{ .is_lz77_length = false, .context = @intCast(lz77.nonserialized_distance_context), .value = dist_symbol });
+                try out.append(allocator, Token.init(@intCast(lz77.nonserialized_distance_context), dist_symbol));
             }
             const val: u32 = if (is_lz77_length)
                 (prefix_costs[pos].len - @as(u32, @intCast(lz77.min_length)))
             else
                 in.items[pos - 1].value;
-            try out.append(allocator, .{ .is_lz77_length = is_lz77_length, .context = @intCast(prefix_costs[pos].ctx), .value = val });
+            try out.append(allocator, if (is_lz77_length) Token.initLz77(@intCast(prefix_costs[pos].ctx), val) else Token.init(@intCast(prefix_costs[pos].ctx), val));
             pos -= prefix_costs[pos].len;
         }
         std.mem.reverse(Token, out.items);

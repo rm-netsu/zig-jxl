@@ -101,7 +101,7 @@ fn roundtripGroupImage(allocator: std.mem.Allocator, comptime shape: []const usi
     defer tree_ans.deinit(allocator);
     try tree_ans.ensureTotalCapacity(allocator, tree_tokens.items.len);
     for (tree_tokens.items) |t| {
-        tree_ans.appendAssumeCapacity(.{ .is_lz77_length = t.is_lz77_length, .context = t.context, .value = t.value });
+        tree_ans.appendAssumeCapacity(.{ .context = t.context, .value = t.value });
     }
     var tree_streams = [_]std.ArrayList(enc_ans.Token){tree_ans};
     var tree_code = enc_ans.EntropyEncodingData.init(allocator);
@@ -127,7 +127,7 @@ fn roundtripGroupImage(allocator: std.mem.Allocator, comptime shape: []const usi
         errdefer stream_ans.deinit(allocator);
         try stream_ans.ensureTotalCapacity(allocator, tokens.items.len);
         for (tokens.items) |t| {
-            stream_ans.appendAssumeCapacity(.{ .is_lz77_length = t.is_lz77_length, .context = t.context, .value = t.value });
+            stream_ans.appendAssumeCapacity(.{ .context = t.context, .value = t.value });
         }
         try all_tokens.append(allocator, stream_ans);
     }

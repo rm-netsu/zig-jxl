@@ -34,11 +34,12 @@ pub const kNumNonrefProperties = options.kNumNonrefProperties;
 pub const kANSLogTabSize = 12;
 pub const kANSTabSize = 1 << kANSLogTabSize;
 
-/// Port of `Token` (enc_ans.h).
+/// Port of `Token` (enc_ans.h) — the 8-byte form with the LZ77-length
+/// flag packed into bit 31 of `context`; must stay layout-identical to
+/// `enc_ans.Token` (the encoder aliases views between the two types).
 pub const Token = struct {
-    is_lz77_length: bool = false,
-    context: u32,
-    value: u32,
+    context: u32 = 0,
+    value: u32 = 0,
 };
 
 /// Port of `ResidualToken` (enc_ma.h).

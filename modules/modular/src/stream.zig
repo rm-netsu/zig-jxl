@@ -691,7 +691,12 @@ pub fn encodeStreamTokens(
         if (ch.w == 0 or ch.h == 0) continue;
         total += ch.w * ch.h;
     }
-    try tokens.ensureUnusedCapacity(allocator, total);
+    // `ensureUnusedCapacity` would grow by the ArrayList's 1.5x policy;
+    // the per-stream token count below is exact (one token per sample of
+    // the counted channels), so the precise reservation holds the whole
+    // stream without any slack (the token block is the encode's biggest
+    // live allocation — 50% slack on it was 100+ MB on a 10 MP image).
+    try tokens.ensureTotalCapacityPrecise(allocator, tokens.items.len + total);
     for (0..nb_channels) |c| {
         const ch = &image.channels.items[c];
         if (c >= image.nb_meta_channels and (ch.w > max_chan_size or ch.h > max_chan_size)) break;

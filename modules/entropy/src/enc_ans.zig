@@ -40,13 +40,42 @@ pub const k_num_fixed_histograms: usize = 1;
 // ---------------------------------------------------------------------------
 
 /// Integer to be encoded by an entropy coder, either ANS or Huffman.
+/// Port of `Token` (enc_ans.h) — 8 bytes, like libjxl's `{context, value}`.
+/// libjxl carries the `is_lz77_length` marker in a separate field; here it
+/// is packed into bit 31 of `context` instead: contexts are MA-tree leaf
+/// indices plus the small LZ77 special contexts, so bits 0..30 always
+/// suffice, and the token stream is the single biggest live allocation of
+/// a lossless encode (one token per residual; a 100 MP photo carries
+/// ~300M of them) — the 12-byte layout held 50% more RAM than this one.
+/// All context-index users must go through `contextOf()`; the raw field
+/// may carry the flag.
 pub const Token = struct {
-    is_lz77_length: bool = false,
     context: u32 = 0,
     value: u32 = 0,
 
+    pub const kLz77Flag: u32 = 1 << 31;
+
     pub fn init(context: u32, value: u32) Token {
         return .{ .context = context, .value = value };
+    }
+
+    /// A length-command token (libjxl's `is_lz77_length` tokens).
+    pub fn initLz77(context: u32, value: u32) Token {
+        return .{ .context = context | kLz77Flag, .value = value };
+    }
+
+    pub fn isLz77Length(self: Token) bool {
+        return self.context & kLz77Flag != 0;
+    }
+
+    /// The context with the LZ77 flag masked out — the histogram index.
+    pub fn contextOf(self: Token) u32 {
+        return self.context & ~kLz77Flag;
+    }
+
+    /// Marks a token in place as a length-command token.
+    pub fn setLz77Length(self: *Token) void {
+        self.context |= kLz77Flag;
     }
 };
 
@@ -1027,8 +1056,8 @@ fn chooseUintConfigs(
 
     for (tokens) |stream| {
         for (stream.items) |token| {
-            const histo = codes.context_map.items[token.context];
-            histo_volume[histo + (if (token.is_lz77_length) num_histo else 0)] += 1;
+            const histo = codes.context_map.items[token.contextOf()];
+            histo_volume[histo + (if (token.isLz77Length()) num_histo else 0)] += 1;
         }
     }
     var max_histo_volume: usize = 0;
@@ -1044,8 +1073,8 @@ fn chooseUintConfigs(
         defer allocator.free(next_offset);
         for (tokens) |stream| {
             for (stream.items) |token| {
-                const histo = codes.context_map.items[token.context] +
-                    (if (token.is_lz77_length) num_histo else 0);
+                const histo = codes.context_map.items[token.contextOf()] +
+                    (if (token.isLz77Length()) num_histo else 0);
                 transposed[next_offset[histo]] = token.value;
                 next_offset[histo] += 1;
             }
@@ -1261,14 +1290,14 @@ pub fn writeTokens(
     var num_extra_bits: usize = 0;
     if (codes.use_prefix_code) {
         for (tokens) |token| {
-            const histo = codes.context_map.items[context_offset + token.context];
-            const enc = if (token.is_lz77_length)
+            const histo = codes.context_map.items[context_offset + token.contextOf()];
+            const enc = if (token.isLz77Length())
                 &codes.lz77.length_uint_config
             else
                 &codes.uint_config.items[histo];
             const e = enc.encode(token.value);
             var tok = e.token;
-            if (token.is_lz77_length) tok += codes.lz77.min_symbol;
+            if (token.isLz77Length()) tok += codes.lz77.min_symbol;
             const info = &codes.encoding_info.items[histo].items[tok];
             // Combine two calls to the BitWriter.
             const data: u64 = @as(u64, info.bits) | (@as(u64, e.bits) << @intCast(info.depth));
@@ -1286,8 +1315,8 @@ pub fn writeTokens(
     // bits average well under 56 bits), so pre-growing to tokens.len/2
     // absorbs the whole stream without the realloc-and-copy storm of
     // doubling growth (a multi-MB copy chain for large token streams).
-    try out.ensureTotalCapacity(allocator, tokens.len / 2 + 16);
-    try out_nbits.ensureTotalCapacity(allocator, tokens.len / 2 + 16);
+    try out.ensureTotalCapacityPrecise(allocator, tokens.len / 2 + 16);
+    try out_nbits.ensureTotalCapacityPrecise(allocator, tokens.len / 2 + 16);
     var allbits: u64 = 0;
     var numallbits: usize = 0;
     // Writes in *reversed* order.
@@ -1297,14 +1326,14 @@ pub fn writeTokens(
         while (i > 0) {
             i -= 1;
             const token = tokens[@intCast(i)];
-            const histo = codes.context_map.items[context_offset + token.context];
-            const enc = if (token.is_lz77_length)
+            const histo = codes.context_map.items[context_offset + token.contextOf()];
+            const enc = if (token.isLz77Length())
                 &codes.lz77.length_uint_config
             else
                 &codes.uint_config.items[histo];
             const e = enc.encode(token.value);
             var tok = e.token;
-            if (token.is_lz77_length) tok += codes.lz77.min_symbol;
+            if (token.isLz77Length()) tok += codes.lz77.min_symbol;
             const info = &codes.encoding_info.items[histo].items[tok];
             std.debug.assert(info.freq > 0);
             // Extra bits first as this is reversed.
@@ -1443,11 +1472,11 @@ pub fn buildAndEncodeHistograms(
         if (codes.lz77.enabled) {
             for (stream.items) |token| {
                 total_tokens += 1;
-                const enc = if (token.is_lz77_length) &codes.lz77.length_uint_config else &token_uint_config;
+                const enc = if (token.isLz77Length()) &codes.lz77.length_uint_config else &token_uint_config;
                 const e = enc.encode(token.value);
                 var tok = e.token;
-                if (token.is_lz77_length) tok += codes.lz77.min_symbol;
-                try builder.items[token.context].add(allocator, tok);
+                if (token.isLz77Length()) tok += codes.lz77.min_symbol;
+                try builder.items[token.contextOf()].add(allocator, tok);
             }
         } else if (num_contexts == 1) {
             for (stream.items) |token| {
@@ -1459,7 +1488,7 @@ pub fn buildAndEncodeHistograms(
             for (stream.items) |token| {
                 total_tokens += 1;
                 const e = token_uint_config.encode(token.value);
-                try builder.items[token.context].add(allocator, e.token);
+                try builder.items[token.contextOf()].add(allocator, e.token);
             }
         }
     }

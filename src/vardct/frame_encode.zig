@@ -622,7 +622,6 @@ fn toAnsTokens(
     try out.ensureTotalCapacity(allocator, src.len);
     for (src) |t| {
         out.appendAssumeCapacity(.{
-            .is_lz77_length = t.is_lz77_length,
             .context = t.context,
             .value = t.value,
         });
@@ -1055,7 +1054,6 @@ pub fn encodeTranscodeFrameOptions(
             try all_tokens.items[sid].append(
                 allocator,
                 .{
-                    .is_lz77_length = t.is_lz77_length,
                     .context = t.context,
                     .value = t.value,
                 },
@@ -1090,7 +1088,6 @@ pub fn encodeTranscodeFrameOptions(
         defer tree_token_streams[0].deinit(allocator);
         for (tree_tokens.items) |t| {
             try tree_token_streams[0].append(allocator, .{
-                .is_lz77_length = t.is_lz77_length,
                 .context = t.context,
                 .value = t.value,
             });

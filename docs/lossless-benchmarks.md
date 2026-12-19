@@ -360,3 +360,47 @@ Where the CPU went: the per-property fill+sweep lanes of FindBestSplit
 fold; scratch per property, no allocation inside the lanes; `--timing`
 runs sequential so the profile stays additive). The fill loop itself is
 untouched — §N+11's measured floor stands.
+
+## 8-byte tokens + exact capacity + page-allocated patch scratch (bit-identical)
+
+Driven by a new live-set profiler (a counting allocator reporting the
+requested live bytes at each `--timing` stage boundary; see CHANGES.md
+N+13): on the 10 MP reference image the tokenize-stage live set was
+393 MiB — the token block itself, at 12 B per element where libjxl's
+Token is 8 B, and with +50% ArrayList capacity slack over the exact
+18.7 M tokens. The fixes, all bit-identical by construction and
+corpus-verified: the `is_lz77_length` flag packed into bit 31 of
+`context` (Token 12 → 8 B, both mirror types in lockstep), the
+per-stream reservations switched to `ensureTotalCapacityPrecise` (the
+count is exact; no growth realloc ever runs), and the patch-search
+transients (flood-fill background, visited/is_background maps, the
+seed-enqueue queue) moved to the page allocator so their pages return
+to the OS at free instead of staying resident as allocator slabs — the
+patch stage had been setting the process VmHWM by itself (~220 MB
+touched on that image; the queue prealloc is 2x the seed-pixel count
+and a smooth-sky photo plants 131 k seeds). The group-stream
+tokenization also moved onto lanes (independent token lists; unchanged
+per-stream order), which is a multicore win and neutral on the
+quota-limited reference box.
+
+Corpus check (7 images by SHA-256 prefix, ReleaseFast, same method as
+the tables above): outputs byte-identical per image and option mode
+(cmp-verified), roundtrips pixel-exact, 204/204 tests; wall time parity
+within noise. Peak RSS:
+
+| image | N+12 round | this round |
+|---|---:|---:|
+| 11a5987e3405 | 393 MB | 277 MB |
+| 573278cb8be8 | 416 MB | 353 MB |
+| 845a3c4387b3 | 399 MB | 285 MB |
+| 95755fe16331 | 397 MB | 374 MB |
+| c66d1981bb39 | 204 MB | 205 MB |
+| c73843eea746 | 204 MB | 205 MB |
+| d985d99c84fd | 204 MB | 205 MB |
+
+(the three small images sit at the smp allocator's floor; repeated runs
+of d985d99c84fd also showed 153 MB, the first-touch variance of the
+allocator's slab reuse). On the reference image the tokenize live set
+fell 393 → 215 MiB (71 MiB of group-stream channels + 142.7 MiB of tokens
+at exact 8-byte capacity) and the patch stage's contribution to the
+process peak dropped to ~21 MB (mmap'd transients).

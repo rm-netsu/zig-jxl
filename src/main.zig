@@ -8,7 +8,11 @@ const std = @import("std");
 const jxl = @import("jxl");
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    // Counting-allocator wrapper: powers the `--timing` live-set reports
+    // (see codec/memtrace.zig); the counter itself is always mounted so
+    // the reports can be toggled at run time by the CLI flag.
+    var mem_counter = jxl.codec.memtrace.Counter{ .child = init.gpa };
+    const allocator = mem_counter.allocator();
     const io = init.io;
 
     var args_iter = try std.process.Args.Iterator.initAllocator(
@@ -285,6 +289,7 @@ fn encodeCommand(
             nb_repeats = v;
         } else if (std.mem.eql(u8, arg, "--timing")) {
             jxl.codec.encoder.timing = true;
+            jxl.codec.memtrace.enabled = true;
         } else if (std.mem.eql(u8, arg, "--effort") or
             std.mem.eql(u8, arg, "-e"))
         {
@@ -470,6 +475,7 @@ fn encodeCommand(
     if (jxl.png.isPng(magic)) {
         // PNG input: streamed decode with color-metadata passthrough.
         var src = try jxl.png.read(allocator, &in_file_reader.interface);
+        jxl.codec.memtrace.report("png:decode");
         defer src.pixels.deinit();
         defer if (src.color.icc) |b| allocator.free(b);
         const pb = &src.pixels;

@@ -429,8 +429,19 @@ fn findTextLikePatchesImpl(
     }
 
     // Search for "similar enough" pixels near the screenshot-like areas.
-    const is_background = try allocator.alloc(u8, xsize * ysize);
-    defer allocator.free(is_background);
+    // The scratch below (is_background/background/queue/visited/stack) is
+    // several B/px of *transients*: the flood fill, seed enqueue and
+    // component stacks are alive only inside this search, and they are the
+    // largest short-lived allocations of the whole lossless encode (the
+    // seed grid alone can enqueue millions of queue entries on photos with
+    // smooth areas). They go to the page allocator so the pages return to
+    // the OS at free (a slab-backed allocator would retain them resident,
+    // pinning the process peak RSS at the transient volume even after the
+    // search is over); the patch-search results (the `info` list) stay on
+    // the caller's allocator, which is what ownership needs.
+    const page = std.heap.page_allocator;
+    const is_background = try page.alloc(u8, xsize * ysize);
+    defer page.free(is_background);
     @memset(is_background, 0);
     // The background image stores, per flooded pixel, the *source* seed
     // pixel whose color the flood carried there (libjxl keeps the float
@@ -439,15 +450,19 @@ fn findTextLikePatchesImpl(
     // bit-exact — `colorAt` is a pure load+scale of the same plane
     // sample — and cuts the patch-search peak by 8 bytes per pixel
     // (several hundred MB on a 10 MP image).
-    const background = try allocator.alloc(u32, xsize * ysize);
-    defer allocator.free(background);
+    const background = try page.alloc(u32, xsize * ysize);
+    defer page.free(background);
     @memset(background, std.math.maxInt(u32));
 
     const QueueEntry = struct { cur: XY, src: XY };
     var queue: std.ArrayList(QueueEntry) = .empty;
-    defer queue.deinit(allocator);
-    try queue.ensureTotalCapacity(
-        allocator,
+    defer queue.deinit(page);
+    // 2x the seed-block entry count (the flood can enqueue beyond the
+    // seeds; overflow grows naturally). Precise, not the ArrayList's 1.5x
+    // growth: this is an mmap and the headroom would be resident for the
+    // whole flood.
+    try queue.ensureTotalCapacityPrecise(
+        page,
         2 * num_seeds * kPatchSide * kPatchSide,
     );
     if (can_have_seeds) {
@@ -465,7 +480,7 @@ fn findTextLikePatchesImpl(
                             .y = @intCast(y),
                         };
                         try queue.append(
-                            allocator,
+                            page,
                             .{ .cur = p, .src = p },
                         );
                         is_background[p.y * xsize + p.x] = 1;
@@ -510,7 +525,7 @@ fn findTextLikePatchesImpl(
                     kSimilarThreshold,
                 )) {
                     try queue.append(
-                        allocator,
+                        page,
                         .{ .cur = next, .src = src },
                     );
                     is_background[next.y * xsize + next.x] = 1;
@@ -518,21 +533,25 @@ fn findTextLikePatchesImpl(
             }
         }
     }
-    queue.clearRetainingCapacity();
+    // The queue is dead here: return its (mmap'd) pages before the
+    // component phase allocates visited/stack, so the two phases' peaks do
+    // not stack.
+    queue.deinit(page);
+    queue = .empty;
 
     // Find small connected components outside the "similar enough" areas,
     // compute bounding boxes, and run heuristics to exclude some patches.
-    const visited = try allocator.alloc(u8, xsize * ysize);
-    defer allocator.free(visited);
+    const visited = try page.alloc(u8, xsize * ysize);
+    defer page.free(visited);
     @memset(visited, 0);
     var stack: std.ArrayList(XY) = .empty;
-    defer stack.deinit(allocator);
+    defer stack.deinit(page);
     for (0..ysize) |y| {
         for (0..xsize) |x| {
             if (is_background[y * xsize + x] != 0) continue;
             stack.clearRetainingCapacity();
             try stack.append(
-                allocator,
+                page,
                 .{ .x = @intCast(x), .y = @intCast(y) },
             );
             var min_x = x;
@@ -568,7 +587,7 @@ fn findTextLikePatchesImpl(
                             .y = @intCast(ny),
                         };
                         if (is_background[next.y * xsize + next.x] == 0) {
-                            try stack.append(allocator, next);
+                            try stack.append(page, next);
                         } else {
                             if (!found_border) {
                                 reference = next;

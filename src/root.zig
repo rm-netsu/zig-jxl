@@ -54,6 +54,10 @@ pub const codec = struct {
     pub const encoder = @import("codec/encoder.zig");
     pub const decoder = @import("codec/decoder.zig");
     pub const animation = @import("codec/animation.zig");
+    /// Counting-allocator instrumentation (the `--timing` live-set
+    /// reports); re-exported here so the CLI front-end and the encoder
+    /// share the same module instance (and thus the same counters).
+    pub const memtrace = @import("codec/memtrace.zig");
 };
 pub const jpeg = struct {
     pub const jpeg_data = @import("jpeg/jpeg_data.zig");
