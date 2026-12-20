@@ -71,6 +71,14 @@ pub const Transform = struct {
     predictor: u32 = 0, // Predictor::Zero
     ordered_palette: bool = true,
     lossy_palette: bool = false,
+    /// Transient encoder-side hint, never serialized: the single-channel
+    /// palette pass scans each channel's min/max once to size its budget
+    /// (`channel_colors_percent`), and the forward palette used to rescan
+    /// the same unchanged channel for the same values. Carrying them on
+    /// the pending transform keeps the scan single without touching the
+    /// recorded/serialized transform (doTransform copies only the
+    /// codestream fields).
+    minmax_hint: ?[2]pixel_type = null,
     squeezes: std.ArrayList(SqueezeParams) = .empty,
     allocator: std.mem.Allocator,
 

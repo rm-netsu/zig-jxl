@@ -556,17 +556,24 @@ pub const PaletteStats = struct {
 
 /// Forward palette for a single channel (the `nb == 1` "ChannelCompact"
 /// path of `FwdPaletteIteration`). Returns the palette size, or null when
-/// the channel needs more colors than `max_colors`.
-fn fwdChannelPalette(image: *Image, begin_c: usize, max_colors: u32) !?u32 {
+/// the channel needs more colors than `max_colors`. `minmax_hint` is the
+/// caller's min/max of the same unchanged channel (the budgeting scan in
+/// `tryPalettes`) — passing it skips the second full-channel scan.
+fn fwdChannelPalette(image: *Image, begin_c: usize, max_colors: u32, minmax_hint: ?[2]pixel_type) !?u32 {
     if (max_colors == 0) return null;
     const ch = &image.channels.items[begin_c];
     const h = ch.h;
     var minval: pixel_type = std.math.maxInt(pixel_type);
     var maxval: pixel_type = std.math.minInt(pixel_type);
-    for (0..h) |y| {
-        for (ch.row(y)) |v| {
-            if (v < minval) minval = v;
-            if (v > maxval) maxval = v;
+    if (minmax_hint) |mm| {
+        minval = mm[0];
+        maxval = mm[1];
+    } else {
+        for (0..h) |y| {
+            for (ch.row(y)) |v| {
+                if (v < minval) minval = v;
+                if (v > maxval) maxval = v;
+            }
         }
     }
     const lookup_table_size: i64 = @as(i64, maxval) - @as(i64, minval) + 1;
@@ -660,6 +667,7 @@ pub fn fwdPalette(
     max_colors: u32,
     ordered: bool,
     bit_depth: u32,
+    minmax_hint: ?[2]pixel_type,
 ) !?PaletteStats {
     try transforms.checkEqualChannels(image, begin_c, end_c);
     if (begin_c < image.nb_meta_channels) return error.InvalidChannelRange;
@@ -670,7 +678,7 @@ pub fn fwdPalette(
     if (max_colors < 2) return null;
 
     if (nb == 1) {
-        if (try fwdChannelPalette(image, begin_c, max_colors)) |n| {
+        if (try fwdChannelPalette(image, begin_c, max_colors, minmax_hint)) |n| {
             return .{ .nb_colors = n };
         }
         return null;
@@ -854,7 +862,7 @@ pub fn doTransform(
             .rct => break :blk try fwdRct(image, t.begin_c, t.rct_type),
             .squeeze => break :blk try fwdSqueeze(image, t.squeezes.items),
             .palette => {
-                if (try fwdPalette(allocator, image, t.begin_c, t.begin_c + t.num_c - 1, t.nb_colors, t.ordered_palette, ctx.bit_depth)) |stats| {
+                if (try fwdPalette(allocator, image, t.begin_c, t.begin_c + t.num_c - 1, t.nb_colors, t.ordered_palette, ctx.bit_depth, t.minmax_hint)) |stats| {
                     copy.nb_colors = stats.nb_colors;
                     copy.nb_deltas = stats.nb_deltas;
                     copy.predictor = stats.predictor;
@@ -1003,6 +1011,7 @@ pub fn tryPalettes(
             t.num_c = 1;
             t.nb_colors = @intCast(max_colors);
             t.ordered_palette = true;
+            t.minmax_hint = .{ minval, maxval };
             _ = try doTransformMaybe(allocator, image, &t, ctx, transforms_out, params.reverts, channel_cost_before);
         }
     }
@@ -1182,7 +1191,7 @@ test "fwdPalette/inversePalette roundtrip: RGB few colors" {
         try orig.channels.append(alloc, oc);
     }
 
-    const stats = try fwdPalette(alloc, &img, 0, 2, 256, true, 8);
+    const stats = try fwdPalette(alloc, &img, 0, 2, 256, true, 8, null);
     try testing.expect(stats != null);
     try testing.expectEqual(@as(u32, 5), stats.?.nb_colors);
     try testing.expectEqual(@as(usize, 2), img.channels.items.len); // palette + index
@@ -1205,7 +1214,7 @@ test "fwdPalette: implicit cube colors stay out of the explicit palette" {
             for (0..3) |c| img.channels.items[c].row(y)[x] = implicitPaletteColor(k, c, 8);
         }
     }
-    const stats = try fwdPalette(alloc, &img, 0, 2, 300, true, 8);
+    const stats = try fwdPalette(alloc, &img, 0, 2, 300, true, 8, null);
     try testing.expect(stats != null);
     // Only implicit colors present, so no explicit palette entries were
     // needed and the transform is not useful (single-color rule does not
@@ -1228,7 +1237,7 @@ test "fwdChannelPalette: 16-bit wide-range channel uses the sorted-set path" {
             img.channels.items[0].row(y)[x] = vals[rand.uintLessThan(usize, vals.len)];
         }
     }
-    const stats = try fwdPalette(alloc, &img, 0, 0, 8, true, 16);
+    const stats = try fwdPalette(alloc, &img, 0, 0, 8, true, 16, null);
     try testing.expect(stats != null);
     try testing.expectEqual(@as(u32, 5), stats.?.nb_colors);
     // Palette channel is sorted ascending.

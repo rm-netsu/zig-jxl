@@ -502,8 +502,7 @@ comptime {
 /// Views a per-stream `Token` list as the entropy-library token type
 /// without copying — the token stream for a large image is the single
 /// biggest live allocation of the encode (one 8-byte token per residual;
-/// a 100MP RGB photo carries ~300M of them), and the previous
-/// token-by-token conversion held a full duplicate in RAM while also
+/// a 100MP RGB photo carries ~300M of them), and the previous/// token-by-token conversion held a full duplicate in RAM while also
 /// memcpying it (both pure waste: the bitstream is identical).
 fn ansTokenView(list: *std.ArrayList(Token)) *std.ArrayList(ANSToken) {
     return @alignCast(@ptrCast(list));
@@ -1071,6 +1070,17 @@ const FrameEncoder = struct {
         }
     }
 
+    /// Drops the plane data of every channel of `image` (geometry kept):
+    /// once the stream's tokens exist, the bitstream needs nothing more
+    /// from the pixels. Called per stream right after its tokenization
+    /// on non-responsive frames, capping the pixel+token coexistence at
+    /// one stream's planes instead of the sum over all streams.
+    fn freeStreamPlanes(image: *Image) void {
+        for (image.channels.items) |*ch| {
+            ch.plane.deinit();
+        }
+    }
+
     fn buildStreams(self: *FrameEncoder) !void {
         const fd = &self.fd;
         const group_dim = fd.group_dim;
@@ -1154,6 +1164,7 @@ const FrameEncoder = struct {
         self.modular_options.nb_repeats = tier.nb_repeats;
         self.modular_options.nb_repeats_gather = self.opts.nb_repeats_override;
         stream.timing = timing;
+        enc_ans.timing = timing;
         {
             const t = stageStart();
             defer stageEnd("tokenize:tree_tokens", t);
@@ -1231,21 +1242,27 @@ const FrameEncoder = struct {
         // group streams run on lanes (min(4, cpus) workers over an atomic
         // job index) with an unchanged per-stream token sequence: the
         // output stays bit-identical by construction. `--timing` keeps the
-        // sequential form so the profile stays additive.
+        // sequential form so the profile stays additive. Each stream's
+        // planes are dropped right after its tokenization (non-responsive
+        // frames) so the pixels of the later streams never coexist with
+        // the tokens of the earlier ones.
         {
             const t = stageStart();
             defer stageEnd("tokenize:streams", t);
             try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
+            if (!self.opts.responsive) freeStreamPlanes(&self.full_image);
             peakRssReport("tokenize:global_stream");
             if (timing or self.group_streams.items.len < 2) {
                 for (self.group_streams.items) |*gs| {
                     try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+                    if (!self.opts.responsive) freeStreamPlanes(&gs.image);
                 }
             } else {
                 const n_lanes = @min(@min(4, self.group_streams.items.len), std.Thread.getCpuCount() catch 1);
                 if (n_lanes <= 1) {
                     for (self.group_streams.items) |*gs| {
                         try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
+                        if (!self.opts.responsive) freeStreamPlanes(&gs.image);
                     }
                 } else {
                     const TokenizeJob = struct {
@@ -1263,6 +1280,7 @@ const FrameEncoder = struct {
                                     if (job.failed == null) job.failed = err;
                                     return;
                                 };
+                                if (!job.enc.opts.responsive) freeStreamPlanes(&gs.image);
                             }
                         }
                     };
@@ -1658,6 +1676,17 @@ pub fn encode(allocator: Allocator, pixels: *PixelBuffer, opts: EncodeOptions, w
     defer phase.deinit();
     try prepareFrame(&fe, &phase, if (opts.free_input_pixels) pixels else null);
 
+    // The interleaved input copy is dead once the encoder owns its planar
+    // channels (nothing after prepareFrame reads pixel data — only the
+    // geometry/metadata fields). With `free_input_pixels` the caller
+    // transferred ownership, so free it here: the training/tokenization
+    // peak does not carry ~2 bytes/sample of stale input, and the empty
+    // slice keeps a later `deinit` a no-op.
+    if (opts.free_input_pixels and pixels.data.len > 0) {
+        allocator.free(pixels.data);
+        pixels.data = &.{};
+    }
+
     // --- Headers + [patch reference frame] + the main frame ---
     try writeCodestreamHeaders(&fe, writer);
     if (phase.ref_frame) |rf| appendFrameBytes(writer, rf);
@@ -1858,6 +1887,17 @@ fn stageEndRss(name: []const u8, t0: ?u64) void {
     stageEnd(name, t0);
     peakRssReport(name);
     memtrace.report(name);
+}
+
+/// Peak resident set of this process in KiB (getrusage ru_maxrss), or 0
+/// when the syscall fails. Reported under `--timing` so the resource
+/// profile needs no external /usr/bin/time harness.
+pub fn peakRssKib() usize {
+    var ru: std.os.linux.rusage = undefined;
+    // who = 0: RUSAGE_SELF (whole process) on Linux.
+    const rc = std.os.linux.getrusage(0, &ru);
+    if (rc != 0) return 0;
+    return if (ru.maxrss > 0) @intCast(ru.maxrss) else 0;
 }
 
 /// Builds metadata, frame header, channels, transforms, streams and tokens
@@ -2176,8 +2216,7 @@ fn writeCodestreamHeaders(fe: *FrameEncoder, writer: *BitWriter) !void {
 /// the DC global section starts with the patch dictionary (libjxl order:
 /// patches, splines, noise, dequant DC, modular global info).
 fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void {
-    const t_frame = stageStart();
-    const allocator = fe.allocator;
+    const t_frame = stageStart();    const allocator = fe.allocator;
     if (phase) |ph| if (ph.found) {
         fe.frame.flags |= frame_mod.Flags.kPatches;
     };
@@ -2222,33 +2261,39 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
 
     // Tree histograms + tree tokens (6 contexts). The histogram parameters
     // follow the speed tier (libjxl HistogramParams::ForModular).
+    // `tree_tokens_view` is a LIVE view of the encoder's list: the histogram
+    // pass may adopt LZ77 output into the stream in place, and the token
+    // write below must then serialize the adopted list — a copy taken here
+    // would keep pointing at the freed original (the latent double-free of
+    // the LZ77-adoption path; the stream views below are live aliases for
+    // the same reason).
     const histo_params = fe.tier.histo;
-    const t_tree = stageStart();
+    const tree_tokens_view: []std.ArrayList(ANSToken) = ansTokenView(&fe.tree_tokens)[0..1];
+    var tree_code = enc_ans.EntropyEncodingData.init(allocator);
+    defer tree_code.deinit();
     {
-        defer stageEndRss("write:tree_entropy", t_tree);
-        const tree_tokens_ans = ansTokenView(&fe.tree_tokens).*; // aliased, not copied
-        var tree_token_streams = [_]std.ArrayList(ANSToken){tree_tokens_ans};
-        var tree_code = enc_ans.EntropyEncodingData.init(allocator);
-        defer tree_code.deinit();
-        _ = try stream.buildHistograms(allocator, &histo_params, ma.kNumTreeContexts, tree_token_streams[0..], &tree_code, main_section);
-        _ = try stream.writeTokens(allocator, tree_tokens_ans.items, &tree_code, 0, main_section);
+        const t_tree = stageStart();
+        defer stageEndRss("wf:histo_tree", t_tree);
+        _ = try stream.buildHistograms(allocator, &histo_params, ma.kNumTreeContexts, tree_tokens_view, &tree_code, main_section);
+    }
+    {
+        const t = stageStart();
+        defer stageEnd("wf:tok_tree", t);
+        _ = try stream.writeTokens(allocator, tree_tokens_view[0].items, &tree_code, 0, main_section);
     }
     // The tree tokens are dead now: every stream token list below is freed
     // right after its section is written, and this drops the tree's list
     // from the frame's peak the same way.
     fe.tree_tokens.clearAndFree(allocator);
 
-    // Stream histograms over all streams' tokens (in-place views; the
-    // FrameEncoder owns and frees the lists).
+    // Stream histograms over all streams' tokens — a LIVE view of the
+    // encoder's lists (the FrameEncoder owns and frees them): the LZ77
+    // adoption inside the histogram pass replaces whole streams in place,
+    // and a copied view would dangle after the swap.
+    const all_tokens: []std.ArrayList(ANSToken) = @as([*]std.ArrayList(ANSToken), @alignCast(@ptrCast(fe.tokens.items.ptr)))[0..fe.tokens.items.len];
     const t_histo = stageStart();
     {
-        defer stageEndRss("write:stream_histograms", t_histo);
-        var all_tokens = try allocator.alloc(std.ArrayList(ANSToken), fe.tokens.items.len);
-        defer allocator.free(all_tokens);
-        for (fe.tokens.items, 0..) |*list, i| {
-            all_tokens[i] = ansTokenView(list).*;
-        }
-
+        defer stageEndRss("wf:histo_streams", t_histo);
         var stream_code = enc_ans.EntropyEncodingData.init(allocator);
         defer stream_code.deinit();
         // The stream histograms carry the per-stream distance multipliers so the
@@ -2270,7 +2315,11 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
             }
             try gh.write(main_section);
             const sid = stream.ModularStreamId.global().id(&fe.fd);
-            _ = try stream.writeTokens(allocator, all_tokens[sid].items, &stream_code, 0, main_section);
+            {
+                const t = stageStart();
+                defer stageEnd("wf:tok_global", t);
+                _ = try stream.writeTokens(allocator, all_tokens[sid].items, &stream_code, 0, main_section);
+            }
         }
         fe.tokens.items[0].clearAndFree(allocator);
 
@@ -2287,7 +2336,15 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
                     try gh.transforms.append(allocator, t.*);
                 }
                 try gh.write(sec);
-                _ = try stream.writeTokens(allocator, all_tokens[gs.stream_id].items, &stream_code, 0, sec);
+                {
+                    const t = stageStart();
+                    defer stageEnd("wf:tok_groups", t);
+                    _ = try stream.writeTokens(allocator, all_tokens[gs.stream_id].items, &stream_code, 0, sec);
+                }
+                // This group's tokens are in its section: release the list
+                // right away — the streams after this one no longer coexist
+                // with them (the peak of the section-writing phase drops
+                // from all-streams' tokens to one stream's).
                 fe.tokens.items[gs.stream_id].clearAndFree(allocator);
             }
         }
@@ -2334,11 +2391,14 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
             sizes[i] = @intCast(sw.bitsWritten() / 8);
         }
         try toc_mod.writeTocWithPermutation(allocator, p, sizes, writer);
-        for (physical) |*sw| {
-            const bytes = try sw.takeBytes();
-            defer allocator.free(bytes);
-            writer.writeBytes(bytes);
-        }
+        {
+            const t = stageStart();
+            defer stageEnd("wf:copy", t);
+            for (physical) |*sw| {
+                const bytes = try sw.takeBytes();
+                defer allocator.free(bytes);
+                writer.writeBytes(bytes);
+            }        }
     } else {
         const sizes = try allocator.alloc(u32, num_toc_entries);
         defer allocator.free(sizes);
@@ -2346,11 +2406,14 @@ fn writeFrame(fe: *FrameEncoder, writer: *BitWriter, phase: ?*PatchPhase) !void 
             sizes[i] = @intCast(sw.bitsWritten() / 8);
         }
         try toc_mod.writeToc(sizes, writer);
-        for (sections.items) |*sw| {
-            const bytes = try sw.takeBytes();
-            defer allocator.free(bytes);
-            writer.writeBytes(bytes);
-        }
+        {
+            const t = stageStart();
+            defer stageEnd("wf:copy", t);
+            for (sections.items) |*sw| {
+                const bytes = try sw.takeBytes();
+                defer allocator.free(bytes);
+                writer.writeBytes(bytes);
+            }        }
     }
     writer.zeroPadToByte();
     stageEndRss("writeFrame", t_frame);
