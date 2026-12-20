@@ -404,3 +404,39 @@ allocator's slab reuse). On the reference image the tokenize live set
 fell 393 → 215 MiB (71 MiB of group-stream channels + 142.7 MiB of tokens
 at exact 8-byte capacity) and the patch stage's contribution to the
 process peak dropped to ~21 MB (mmap'd transients).
+
+## Round 3 rebased: stream-plane frees, palette-scan dedup, writeFrame/entropy timing, LZ77-adoption ownership fix (bit-identical)
+
+The round-3 resource work rebased onto the current history (CHANGES.md
+N+14): what the earlier rounds did not already carry is the per-stream
+plane freeing (a stream's channel planes drop right after its
+tokenization, capping the pixel+token coexistence at one stream), the
+palette budgeting scan reuse (`minmax_hint` — the second full-channel
+rescan is gone), the `wf:*`/`hist:*`/`hc:*` timing granularity plus a
+final `peak-rss` line, and the ownership fix of the LZ77-adoption path
+in `writeFrame` (live views; the copied list headers previously dangled
+on adoption).
+
+Corpus check (7 images by SHA-256 prefix, ReleaseFast, same method as
+the tables above): outputs byte-identical per image (cmp-verified, also
+5/5 on the synthetic corpus and the periodic adoption-path images at
+e7/e9), roundtrips pixel-exact, 205/205 tests; wall time parity
+(149.0 → 146.7 s). Peak RSS:
+
+| image | previous round | this round |
+|---|---:|---:|
+| 11a5987e3405 | 280 MB | 275 MB |
+| 573278cb8be8 | 353 MB | 354 MB |
+| 845a3c4387b3 | 285 MB | 253 MB |
+| 95755fe16331 | 375 MB | 376 MB |
+| c66d1981bb39 | 204 MB | 204 MB |
+| c73843eea746 | 204 MB | 204 MB |
+| d985d99c84fd | 204 MB | 204 MB |
+
+The plane frees pay where the pixel+token coexistence is the peak
+(845a3c4387b3, −11%); the other large images' peaks sit in the tree
+training (measured floor, §N+11) and the token block itself, so they
+read as parity within run-to-run noise. The CPU-side palette scan
+dedup does not move wall time measurably at this corpus mix (the
+single-channel palette pass is a small share of the encode), but it
+removes one full-channel read per candidate channel.

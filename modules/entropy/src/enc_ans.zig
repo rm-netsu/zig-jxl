@@ -1183,6 +1183,7 @@ pub fn buildAndStoreEntropyCodes(
     for (0..prev_histograms) |i| {
         try clustered_histograms.append(allocator, histogramFromSymbolInfo(allocator, codes.encoding_info.items[i].items, codes.use_prefix_code));
     }
+    const t_cluster = timingStageStart();
     const context_offset = codes.context_map.items.len;
     const cm_old_len = codes.context_map.items.len;
     try codes.context_map.resize(allocator, cm_old_len + builder.len);
@@ -1204,8 +1205,11 @@ pub fn buildAndStoreEntropyCodes(
         std.debug.assert(codes.encoding_info.items.len == 0);
         try clustered_histograms.append(allocator, builder[0].clone());
     }
+    timingStageEnd("hc:cluster", t_cluster);
 
+    const t_uint = timingStageStart();
     try chooseUintConfigs(allocator, codes, params, tokens, clustered_histograms.items);
+    timingStageEnd("hc:choose_uint", t_uint);
 
     var size_writer = SizeWriter{}; // Used if writer == null to estimate costs.
     var cost: usize = if (codes.use_prefix_code) 1 else 3;
@@ -1407,6 +1411,37 @@ pub fn encodeHistograms(allocator: std.mem.Allocator, codes: *const EntropyEncod
 /// Port of `jxl::BuildAndEncodeHistograms`. Applies context clustering,
 /// computes histograms and encodes them. Returns an estimate of the total
 /// bits used. `tokens` is modified in place if LZ77 is applied.
+// ---------------------------------------------------------------------------
+// Sub-stage timing, enabled by the CLI `--timing` flag via the codec
+// layer (the module cannot import it). Development aid; off by default.
+// ---------------------------------------------------------------------------
+pub var timing: bool = false;
+
+fn timingNowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn timingStageStart() ?u64 {
+    if (!timing) return null;
+    return timingNowNs();
+}
+
+fn timingStageEnd(name: []const u8, t0: ?u64) void {
+    if (t0 == null) return;
+    const dt_ms = (timingNowNs() - t0.?) / std.time.ns_per_ms;
+    std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
+}
+
+fn rssProbe(name: []const u8) void {
+    if (!timing) return;
+    var ru: std.os.linux.rusage = undefined;
+    if (std.os.linux.getrusage(0, &ru) == 0 and ru.maxrss > 0) {
+        std.debug.print("[rss-probe] {s}: {d} KiB\n", .{ name, @as(usize, @intCast(ru.maxrss)) });
+    }
+}
+
 pub fn buildAndEncodeHistograms(
     allocator: std.mem.Allocator,
     params: *const HistogramParams,
@@ -1420,7 +1455,10 @@ pub fn buildAndEncodeHistograms(
     codes.lz77.min_symbol = if (params.force_huffman) 512 else 224;
 
     const enc_lz77 = @import("enc_lz77.zig");
+    const t_lz = timingStageStart();
     const tokens_lz77 = try enc_lz77.applyLZ77(allocator, params, num_contexts, tokens, &codes.lz77);
+    timingStageEnd("hist:lz77", t_lz);
+    rssProbe("after applyLZ77");
     var owned_lz77 = tokens_lz77;
     defer {
         // If not adopted below, free the processed streams.
@@ -1456,6 +1494,7 @@ pub fn buildAndEncodeHistograms(
             stream.deinit(allocator);
             stream.* = tokens_lz77[i];
         }
+        rssProbe("after lz77 adoption");
     }
 
     var total_tokens: usize = 0;
@@ -1468,6 +1507,7 @@ pub fn buildAndEncodeHistograms(
     try builder.resize(allocator, num_contexts);
     for (builder.items) |*h| h.* = Histogram.init(allocator);
     const token_uint_config = params.uintConfig();
+    const t_cnt = timingStageStart();
     for (tokens) |stream| {
         if (codes.lz77.enabled) {
             for (stream.items) |token| {
@@ -1493,7 +1533,11 @@ pub fn buildAndEncodeHistograms(
         }
     }
 
+    timingStageEnd("hist:count", t_cnt);
+
     if (params.add_missing_symbols) {
+        const t_ms = timingStageStart();
+        defer timingStageEnd("hist:missing", t_ms);
         for (0..num_contexts) |c| {
             for (0..ans_max_alphabet_size) |symbol| {
                 try builder.items[c].add(allocator, symbol);
@@ -1541,7 +1585,9 @@ pub fn buildAndEncodeHistograms(
     }
 
     // Encode histograms.
+    const t_codes = timingStageStart();
     const entropy_bits = try buildAndStoreEntropyCodes(allocator, codes, params, tokens, builder.items, writer);
+    timingStageEnd("hist:codes", t_codes);
     cost += entropy_bits;
     _ = max_contexts;
     return cost;

@@ -18,8 +18,10 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                   [--timing]           # per-stage encode timing + the
                                        # peak-RSS trace to stderr (each
                                        # stage that raised the HWM is
-                                       # tagged; the entropy stage is
-                                       # timed too)
+                                       # tagged; the entropy stage and
+                                       # the writeFrame sub-stages are
+                                       # timed too; ends with one
+                                       # peak-rss line)
                   [-d/--distance D]    # lossy VarDCT (RGB input, D > 0);
                                        # patches default on at effort >= 7
                   [--epf 0..3]         # lossy loop filter (cjxl --epf;
@@ -123,4 +125,7 @@ the lossless path. It also reports the process RSS high-water mark each
 time a stage raises it, and writes one `[mem] live at <stage>` line per
 stage (requested live bytes of the process, measured by a counting
 allocator) to `/tmp/zjxl-mem.log` — the attribution that peak-RSS
-numbers alone cannot give.
+numbers alone cannot give. The entropy histogram build breaks down
+into `hist:*`/`hc:*` sub-stages, the frame write into `wf:*`
+sub-stages, and the encode ends with a single `peak-rss` line
+(getrusage ru_maxrss).

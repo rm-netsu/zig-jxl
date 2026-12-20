@@ -241,6 +241,20 @@ fn jpegUntranscodeCommand(
     );
 }
 
+/// Under `--timing`, reports the process peak RSS right after the encode
+/// (before the output file write adds its own buffers): one line per
+/// encode, so resource profiling needs no external time(1) harness.
+fn printPeakRss(stderr: *std.Io.Writer) void {
+    if (!jxl.codec.encoder.timing) return;
+    const kib = jxl.codec.encoder.peakRssKib();
+    if (kib == 0) return;
+    stderr.print("[timing] peak-rss: {d} KiB ({d:.1} MiB)\n", .{
+        kib,
+        @as(f64, @floatFromInt(kib)) / 1024.0,
+    }) catch {};
+    stderr.flush() catch {};
+}
+
 fn encodeCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -510,6 +524,8 @@ fn encodeCommand(
         const out_bytes = try writer.takeBytes();
         defer allocator.free(out_bytes);
 
+        printPeakRss(stderr);
+
         const out_file = try std.Io.Dir.cwd().createFile(
             io,
             positional[1],
@@ -569,6 +585,7 @@ fn encodeCommand(
         writer.zeroPadToByte();
         const out_bytes = try writer.takeBytes();
         defer allocator.free(out_bytes);
+        printPeakRss(stderr);
         const file = try std.Io.Dir.cwd().createFile(
             io,
             positional[1],
@@ -607,7 +624,7 @@ fn encodeCommand(
     writer.zeroPadToByte();
     const out_bytes = try writer.takeBytes();
     defer allocator.free(out_bytes);
-
+    printPeakRss(stderr);
     const file = try std.Io.Dir.cwd().createFile(
         io,
         positional[1],
