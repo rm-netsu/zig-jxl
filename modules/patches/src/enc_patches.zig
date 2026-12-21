@@ -343,6 +343,54 @@ fn bgColorAt(opsin: *const Opsin, background: []const u32, xsize: usize, p: XY) 
     return opsin.colorAt(src.x, src.y);
 }
 
+/// The connected-component DFS stack, as a chunked stack of packed pixel
+/// offsets. The reference form (libjxl) is an ArrayList of {x,y} pairs
+/// — 8 B per entry, grown by realloc-copy, and the pop-time-visited
+/// guard pushes duplicates freely, so a photo with large non-background
+/// areas can hold tens of millions of entries (measured: 23.6M live
+/// entries, 267 MB of capacity, on a 10 MP photo). Storing the pixel as
+/// its 4-byte `y*xsize + x` offset and chunking the backing storage (no
+/// realloc copies, no capacity overshoot) preserves the exact push/pop
+/// sequence — the decoded {x,y} is identical, so bounding boxes, the
+/// first-border reference and the pop order are all unchanged — while
+/// cutting the transient to 4 B per touched entry.
+const OffsetStack = struct {
+    chunks: std.ArrayList([]u32) = .empty,
+    len: usize = 0,
+    const kChunkEntries: usize = 1 << 20;
+
+    fn deinit(self: *OffsetStack, page: Allocator) void {
+        for (self.chunks.items) |c| page.free(c);
+        self.chunks.deinit(page);
+        self.* = .{};
+    }
+
+    fn clear(self: *OffsetStack) void {
+        self.len = 0;
+    }
+
+    fn push(self: *OffsetStack, page: Allocator, v: u32) Allocator.Error!void {
+        if (self.len == self.chunks.items.len * kChunkEntries) {
+            try self.chunks.append(page, try page.alloc(u32, kChunkEntries));
+        }
+        self.chunks.items[self.len / kChunkEntries][self.len % kChunkEntries] = v;
+        self.len += 1;
+    }
+
+    fn pop(self: *OffsetStack) ?u32 {
+        if (self.len == 0) return null;
+        self.len -= 1;
+        return self.chunks.items[self.len / kChunkEntries][self.len % kChunkEntries];
+    }
+};
+
+fn decodeOffset(v: u32, xsize: usize) XY {
+    return .{
+        .x = @intCast(v % @as(u32, @intCast(xsize))),
+        .y = @intCast(v / @as(u32, @intCast(xsize))),
+    };
+}
+
 fn findTextLikePatchesImpl(
     allocator: Allocator,
     opsin: Opsin,
@@ -441,6 +489,7 @@ fn findTextLikePatchesImpl(
     // the caller's allocator, which is what ownership needs.
     const page = std.heap.page_allocator;
     const is_background = try page.alloc(u8, xsize * ysize);
+
     defer page.free(is_background);
     @memset(is_background, 0);
     // The background image stores, per flooded pixel, the *source* seed
@@ -454,8 +503,16 @@ fn findTextLikePatchesImpl(
     defer page.free(background);
     @memset(background, std.math.maxInt(u32));
 
-    const QueueEntry = struct { cur: XY, src: XY };
-    var queue: std.ArrayList(QueueEntry) = .empty;
+    // The flood-fill queue. libjxl queues (cur, src) pairs — 16 B per
+    // entry, and a photo with large smooth areas can enqueue most of the
+    // image (the dominant transient of the whole lossless encode).
+    // `src` is recoverable from the background image itself: every
+    // enqueued pixel is written exactly once (guarded by is_background at
+    // enqueue), so writing background[cur] = src at ENQUEUE time instead
+    // of at dequeue time leaves the final array bit-identical while the
+    // queue itself only needs the 4-byte cur offset. That is a 4x cut of
+    // the transient queue volume (e.g. -180 MB on a 10 MP photo).
+    var queue: std.ArrayList(u32) = .empty;
     defer queue.deinit(page);
     // 2x the seed-block entry count (the flood can enqueue beyond the
     // seeds; overflow grows naturally). Precise, not the ArrayList's 1.5x
@@ -481,9 +538,13 @@ fn findTextLikePatchesImpl(
                         };
                         try queue.append(
                             page,
-                            .{ .cur = p, .src = p },
+                            @intCast(p.y * xsize + p.x),
                         );
                         is_background[p.y * xsize + p.x] = 1;
+                        // Seeds are their own flood source (written at
+                        // enqueue so the queue entries carry only the cur
+                        // offset).
+                        background[p.y * xsize + p.x] = @intCast(p.y * @as(usize, xsize) + p.x);
                     }
                 }
             }
@@ -491,9 +552,16 @@ fn findTextLikePatchesImpl(
     }
     var queue_front: usize = 0;
     while (queue_front < queue.items.len) : (queue_front += 1) {
-        const cur = queue.items[queue_front].cur;
-        const src = queue.items[queue_front].src;
-        background[cur.y * xsize + cur.x] = src.y * @as(u32, @intCast(xsize)) + @as(u32, @intCast(src.x));
+        const cur_off = queue.items[queue_front];
+        const cur = XY{
+            .x = @intCast(cur_off % @as(u32, @intCast(xsize))),
+            .y = @intCast(cur_off / @as(u32, @intCast(xsize))),
+        };
+        const src_off = background[cur_off];
+        const src = XY{
+            .x = @intCast(src_off % @as(u32, @intCast(xsize))),
+            .y = @intCast(src_off / @as(u32, @intCast(xsize))),
+        };
         var dy: i32 = -kSearchRadius;
         while (dy <= kSearchRadius) : (dy += 1) {
             var dx: i32 = -kSearchRadius;
@@ -526,9 +594,10 @@ fn findTextLikePatchesImpl(
                 )) {
                     try queue.append(
                         page,
-                        .{ .cur = next, .src = src },
+                        @intCast(next.y * xsize + next.x),
                     );
                     is_background[next.y * xsize + next.x] = 1;
+                    background[next.y * xsize + next.x] = src_off;
                 }
             }
         }
@@ -539,20 +608,21 @@ fn findTextLikePatchesImpl(
     queue.deinit(page);
     queue = .empty;
 
+
     // Find small connected components outside the "similar enough" areas,
     // compute bounding boxes, and run heuristics to exclude some patches.
     const visited = try page.alloc(u8, xsize * ysize);
     defer page.free(visited);
     @memset(visited, 0);
-    var stack: std.ArrayList(XY) = .empty;
+    var stack: OffsetStack = .{};
     defer stack.deinit(page);
     for (0..ysize) |y| {
         for (0..xsize) |x| {
             if (is_background[y * xsize + x] != 0) continue;
-            stack.clearRetainingCapacity();
-            try stack.append(
+            stack.clear();
+            try stack.push(
                 page,
-                .{ .x = @intCast(x), .y = @intCast(y) },
+                @intCast(y * xsize + x),
             );
             var min_x = x;
             var max_x = x;
@@ -561,8 +631,8 @@ fn findTextLikePatchesImpl(
             var reference: XY = .{ .x = 0, .y = 0 };
             var found_border = false;
             var all_similar = true;
-            while (stack.items.len > 0) {
-                const cur = stack.pop().?;
+            while (stack.len > 0) {
+                const cur = decodeOffset(stack.pop().?, xsize);
                 if (visited[cur.y * xsize + cur.x] != 0) continue;
                 visited[cur.y * xsize + cur.x] = 1;
                 if (cur.x < min_x) min_x = cur.x;
@@ -587,7 +657,7 @@ fn findTextLikePatchesImpl(
                             .y = @intCast(ny),
                         };
                         if (is_background[next.y * xsize + next.x] == 0) {
-                            try stack.append(page, next);
+                            try stack.push(page, @intCast(next.y * xsize + next.x));
                         } else {
                             if (!found_border) {
                                 reference = next;
