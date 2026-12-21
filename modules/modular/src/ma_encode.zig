@@ -37,15 +37,28 @@ pub const kANSTabSize = 1 << kANSLogTabSize;
 /// Port of `Token` (enc_ans.h) — the 8-byte form with the LZ77-length
 /// flag packed into bit 31 of `context`; must stay layout-identical to
 /// `enc_ans.Token` (the encoder aliases views between the two types).
+/// Derived residual extra-bit count: the encoder-side tree-training
+/// residual streams are all coded with the fixed hybrid-uint config
+/// (split_exponent 4, msb_in_token 1, lsb_in_token 2), for which `nbits`
+/// is a pure function of the token: tokens < 16 carry no extra bits,
+/// otherwise `nbits = 1 + ((tok - 16) >> 3)` (the decoder-side
+/// `readValue` reconstructs the same relation). Training therefore stores
+/// only the token column per predictor — 14 bytes instead of 28 per
+/// distinct sample — and every consumer derives `nbits` from this table
+/// (256 bytes, L1-resident). The gather path additionally debug-asserts
+/// the derivation against the encoder's own `encode().nbits`.
+const kNbitsOfToken: [256]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        t[i] = if (i < 16) 0 else @intCast(1 + ((i - 16) >> 3));
+    }
+    break :blk t;
+};
+
 pub const Token = struct {
     context: u32 = 0,
     value: u32 = 0,
-};
-
-/// Port of `ResidualToken` (enc_ma.h).
-pub const ResidualToken = struct {
-    tok: u8,
-    nbits: u8,
 };
 
 const Vec8f = @Vector(8, f32);
@@ -234,13 +247,15 @@ pub fn boxIntersects(
 /// Port of `TreeSamples` (enc_ma.h) — collects all data needed to build a tree.
 pub const TreeSamples = struct {
     gpa: Allocator,
-    /// Residual information: token and number of extra bits, per predictor.
-    residuals: std.ArrayList(std.ArrayList(ResidualToken)) = .empty,
+    /// Residual information: the hybrid-uint token per predictor (the
+    /// extra-bit count is derived from the token via `kNbitsOfToken`).
+    residuals: std.ArrayList(std.ArrayList(u8)) = .empty,
     /// Number of occurrences of each sample.
     sample_counts: std.ArrayList(u16) = .empty,
     num_static_props: usize = 0,
-    /// Quantized static properties.
-    static_props: [kNumStaticProperties]std.ArrayList(u32) = .{ .empty, .empty },
+    /// Quantized static properties (values bounded by max_property_values
+    /// + 1 <= 257, so u16 carries every legal value).
+    static_props: [kNumStaticProperties]std.ArrayList(u16) = .{ .empty, .empty },
     /// Property values, quantized to <= 256 distinct values.
     props: std.ArrayList(std.ArrayList(u8)) = .empty,
     /// Dequantization information for `props`.
@@ -289,14 +304,8 @@ pub const TreeSamples = struct {
     pub fn numSamples(self: *const TreeSamples) usize {
         return self.num_samples;
     }
-    pub fn rTokens(self: *const TreeSamples, pred: usize) []const ResidualToken {
+    pub fn rTokens(self: *const TreeSamples, pred: usize) []const u8 {
         return self.residuals.items[pred].items;
-    }
-    pub fn rToken(self: *const TreeSamples, pred: usize, i: usize) ResidualToken {
-        return self.residuals.items[pred].items[i];
-    }
-    pub fn token(self: *const TreeSamples, pred: usize, i: usize) usize {
-        return self.residuals.items[pred].items[i].tok;
     }
     pub fn count(self: *const TreeSamples, i: usize) usize {
         return self.sample_counts.items[i];
@@ -498,13 +507,16 @@ pub const TreeSamples = struct {
         try self.initTable(next_size);
     }
 
-    /// Port of `Hash1`.
+    /// Port of `Hash1`. The residual folds use the token and the
+    /// token-derived extra-bit count — the same two values the stored
+    /// `ResidualToken` carried, so the hash is unchanged.
     fn hash1(self: *const TreeSamples, a: usize) usize {
         const constant: u64 = 0x1e35a7bd;
         var h: u64 = constant;
         for (self.residuals.items) |r| {
-            h = h *% constant +% r.items[a].tok;
-            h = h *% constant +% r.items[a].nbits;
+            const tok = r.items[a];
+            h = h *% constant +% tok;
+            h = h *% constant +% kNbitsOfToken[tok];
         }
         for (0..self.num_static_props) |i| {
             h = h *% constant +% self.static_props[i].items[a];
@@ -526,16 +538,16 @@ pub const TreeSamples = struct {
             h = h *% constant ^ p.items[a];
         }
         for (self.residuals.items) |r| {
-            h = h *% constant ^ r.items[a].tok;
-            h = h *% constant ^ r.items[a].nbits;
+            const tok = r.items[a];
+            h = h *% constant ^ tok;
+            h = h *% constant ^ kNbitsOfToken[tok];
         }
         return @intCast((h >> 16) & (self.dedup_table.items.len - 1));
     }
 
     fn isSameSample(self: *const TreeSamples, a: usize, b: usize) bool {
         for (self.residuals.items) |r| {
-            if (r.items[a].tok != r.items[b].tok) return false;
-            if (r.items[a].nbits != r.items[b].nbits) return false;
+            if (r.items[a] != r.items[b]) return false;
         }
         for (0..self.num_static_props) |i| {
             if (self.static_props[i].items[a] != self.static_props[i].items[b]) return false;
@@ -583,22 +595,24 @@ pub const TreeSamples = struct {
         std.debug.assert(n_nonstatic <= 64);
 
         var tok_buf: [options.kNumModularEncoderPredictors]u8 = undefined;
-        var nbits_buf: [options.kNumModularEncoderPredictors]u8 = undefined;
-        var sprops_buf: [kNumStaticProperties]u32 = undefined;
+        var sprops_buf: [kNumStaticProperties]u16 = undefined;
         var nprops_buf: [64]u8 = undefined;
 
         const config = hybrid_uint.HybridUintConfig.init(4, 1, 2);
         for (self.predictors.items, 0..) |pred, i| {
             const v: pixel_type = @truncate(pixel - predictions[@intFromEnum(pred)]);
             const enc = config.encode(common.packSigned(v));
-            if (enc.token >= 256 or enc.nbits >= 256) {
+            if (enc.token >= 256) {
                 return error.SampleTooLarge;
             }
             tok_buf[i] = @intCast(enc.token);
-            nbits_buf[i] = @intCast(enc.nbits);
+            // The extra-bit count is a pure function of the token for this
+            // fixed config (see `kNbitsOfToken`); the assert keeps the
+            // derivation honest in debug/test builds.
+            std.debug.assert(enc.nbits == kNbitsOfToken[tok_buf[i]]);
         }
         for (0..n_static) |i| {
-            sprops_buf[i] = self.quantizeStaticProperty(@intCast(i), properties[i]);
+            sprops_buf[i] = @intCast(self.quantizeStaticProperty(@intCast(i), properties[i]));
         }
         for (0..n_nonstatic) |k| {
             const i = k + n_static;
@@ -606,7 +620,9 @@ pub const TreeSamples = struct {
         }
 
         // Fold both dedup hashes from the stack values, in the exact fold
-        // order of the original per-list hash1/hash2.
+        // order of the original per-list hash1/hash2 (the residual
+        // nbits-fold uses the token-derived table value, which the assert
+        // above pins to `encode().nbits`).
         const table = self.dedup_table.items;
         const mask: u64 = table.len - 1;
         const c1: u64 = 0x1e35a7bd;
@@ -614,7 +630,7 @@ pub const TreeSamples = struct {
         var h1: u64 = c1;
         for (0..n_preds) |i| {
             h1 = h1 *% c1 +% tok_buf[i];
-            h1 = h1 *% c1 +% nbits_buf[i];
+            h1 = h1 *% c1 +% kNbitsOfToken[tok_buf[i]];
         }
         for (0..n_static) |i| h1 = h1 *% c1 +% sprops_buf[i];
         for (0..n_nonstatic) |i| h1 = h1 *% c1 +% nprops_buf[i];
@@ -623,14 +639,14 @@ pub const TreeSamples = struct {
         for (0..n_nonstatic) |i| h2 = h2 *% c2 ^ nprops_buf[i];
         for (0..n_preds) |i| {
             h2 = h2 *% c2 ^ tok_buf[i];
-            h2 = h2 *% c2 ^ nbits_buf[i];
+            h2 = h2 *% c2 ^ kNbitsOfToken[tok_buf[i]];
         }
         const pos1: usize = @intCast((h1 >> 16) & mask);
         const pos2: usize = @intCast((h2 >> 16) & mask);
 
         const entry1 = table[pos1];
         if (entry1 != kDedupEntryUnused and
-            self.isSameSampleBuf(tok_buf[0..n_preds], nbits_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry1))
+            self.isSameSampleBuf(tok_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry1))
         {
             self.sample_counts.items[entry1] += 1;
             if (self.sample_counts.items[entry1] == std.math.maxInt(u16)) {
@@ -641,7 +657,7 @@ pub const TreeSamples = struct {
         }
         const entry2 = table[pos2];
         if (entry2 != kDedupEntryUnused and
-            self.isSameSampleBuf(tok_buf[0..n_preds], nbits_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry2))
+            self.isSameSampleBuf(tok_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry2))
         {
             self.sample_counts.items[entry2] += 1;
             if (self.sample_counts.items[entry2] == std.math.maxInt(u16)) {
@@ -658,7 +674,7 @@ pub const TreeSamples = struct {
             table[pos2] = @intCast(self.sample_counts.items.len);
         }
         for (0..n_preds) |i| {
-            try self.residuals.items[i].append(gpa, .{ .tok = tok_buf[i], .nbits = nbits_buf[i] });
+            try self.residuals.items[i].append(gpa, tok_buf[i]);
         }
         for (0..n_static) |i| {
             try self.static_props[i].append(gpa, sprops_buf[i]);
@@ -671,18 +687,17 @@ pub const TreeSamples = struct {
     }
 
     /// Compares a candidate sample held in stack buffers against the stored
-    /// sample `b` (same field order as `isSameSample`).
+    /// sample `b` (same field order as `isSameSample`; the residual columns
+    /// are tokens only — the derived nbits is equal iff the tokens are).
     fn isSameSampleBuf(
         self: *const TreeSamples,
         toks: []const u8,
-        nbits: []const u8,
-        sprops: []const u32,
+        sprops: []const u16,
         nprops: []const u8,
         b: usize,
     ) bool {
         for (self.residuals.items, 0..) |r, i| {
-            if (toks[i] != r.items[b].tok) return false;
-            if (nbits[i] != r.items[b].nbits) return false;
+            if (toks[i] != r.items[b]) return false;
         }
         for (0..self.num_static_props) |i| {
             if (sprops[i] != self.static_props[i].items[b]) return false;
@@ -697,10 +712,10 @@ pub const TreeSamples = struct {
     pub fn swap(self: *TreeSamples, a: usize, b: usize) void {
         if (a == b) return;
         for (self.residuals.items) |*r| {
-            std.mem.swap(ResidualToken, &r.items[a], &r.items[b]);
+            std.mem.swap(u8, &r.items[a], &r.items[b]);
         }
         for (0..self.num_static_props) |i| {
-            std.mem.swap(u32, &self.static_props[i].items[a], &self.static_props[i].items[b]);
+            std.mem.swap(u16, &self.static_props[i].items[a], &self.static_props[i].items[b]);
         }
         for (self.props.items) |*p| {
             std.mem.swap(u8, &p.items[a], &p.items[b]);
@@ -1024,12 +1039,22 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
 /// multiplicity and property columns are passed as plain slices so the
 /// per-sample pass walks contiguous arrays.
 ///
+/// Single-scatter form: the original accumulated TWO RMW targets per
+/// sample (the per-(p, sym) count row AND the per-p extra-bit total).
+/// The extra-bit sum of a row, `sum_sym nbits(sym) * row[sym]`, is a pure
+/// function of the count row (the token->nbits map is fixed), so the
+/// second RMW — plus its per-sample multiply and table lookup — was
+/// removed from this hot loop and the value is recomputed where the
+/// sweep consumes it (`rowExtraBits`), over the row's nonzero extent
+/// only (a ~0.2% fraction of the fill volume). Integer sums are exact,
+/// so the sweep sees bit-identical values.
+///
 /// Split-phase profile note (VSTaraLickSkchHD, e7, ReleaseFast, 3.2 GHz):
 /// the scatter destination is L1-resident for every fill call of the
 /// corpus (used rows × max_symbols ≤ 16 KB), and the loop runs at
-/// ~11.5 cycles per sample. That floor was probed with five measured
-/// alternatives, all of which LOST against this plain loop and are
-/// recorded here so they are not retried:
+/// ~11.5 cycles per sample with both scatters (measured). That floor was
+/// probed with five measured alternatives, all of which LOST against the
+/// plain loop and are recorded here so they are not retried:
 ///   - software prefetch of the RMW line (rw=.write, D=32): ±0%; the
 ///     destination is already L1, there is no latency to hide;
 ///   - run accumulation in registers (flush at (p, tok) boundaries):
@@ -1050,22 +1075,18 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
 /// around the call site (identical instructions, different placement).
 noinline fn collectExtraBitsIncreaseStatic(
     sample_counts: []const u16,
-    static_prop_vals: []const u32,
-    rtokens: []const ResidualToken,
+    static_prop_vals: []const u16,
+    rtokens: []const u8,
     count_increase: []i32,
-    extra_bits_increase: []usize,
     begin: usize,
     end: usize,
     max_symbols: usize,
 ) void {
     for (begin..end) |idx| {
-        const rt = rtokens[idx];
+        const t = rtokens[idx];
         const cnt = sample_counts[idx];
         const p = static_prop_vals[idx];
-        const sym: usize = rt.tok;
-        const ebi: usize = @as(usize, rt.nbits) * cnt;
-        count_increase[p * max_symbols + sym] += @intCast(cnt);
-        extra_bits_increase[p] += ebi;
+        count_increase[@as(usize, p) * max_symbols + t] += @intCast(cnt);
     }
 }
 
@@ -1074,22 +1095,36 @@ noinline fn collectExtraBitsIncreaseStatic(
 noinline fn collectExtraBitsIncreaseNonStatic(
     sample_counts: []const u16,
     nonstatic_prop_vals: []const u8,
-    rtokens: []const ResidualToken,
+    rtokens: []const u8,
     count_increase: []i32,
-    extra_bits_increase: []usize,
     begin: usize,
     end: usize,
     max_symbols: usize,
 ) void {
     for (begin..end) |idx| {
-        const rt = rtokens[idx];
+        const t = rtokens[idx];
         const cnt = sample_counts[idx];
         const p = nonstatic_prop_vals[idx];
-        const sym: usize = rt.tok;
-        const ebi: usize = @as(usize, rt.nbits) * cnt;
-        count_increase[@as(usize, p) * max_symbols + sym] += @intCast(cnt);
-        extra_bits_increase[p] += ebi;
+        count_increase[@as(usize, p) * max_symbols + t] += @intCast(cnt);
     }
+}
+
+/// Extra-bit total of one (property-value) count row:
+/// `sum over symbols of nbits(symbol) * row[symbol]` — the exact
+/// integer the removed per-sample RMW accumulated (a regrouping of the
+/// same summands, so the total is bit-identical).
+inline fn rowExtraBits(row: []const i32, max_symbols: usize) usize {
+    var total: usize = 0;
+    var sym: usize = 0;
+    while (sym + 8 <= max_symbols) : (sym += 8) {
+        inline for (0..8) |k| {
+            total +%= @as(usize, kNbitsOfToken[sym + k]) * @as(usize, @intCast(row[sym + k]));
+        }
+    }
+    while (sym < max_symbols) : (sym += 1) {
+        total +%= @as(usize, kNbitsOfToken[sym]) * @as(usize, @intCast(row[sym]));
+    }
+    return total;
 }
 
 /// Optional split-phase statistics (printed when `timing` is on): node count
@@ -1136,16 +1171,16 @@ fn fillBucketOf(touched_bytes: usize) usize {
 /// (u32 or u8 per variant), then n_preds ResidualToken columns, then the
 /// u16 counts column.
 fn dumpFillCall(
-    variant: u32, // 0 = static (u32 column), 1 = non-static (u8 column)
+    variant: u32, // 0 = static (u16 column), 1 = non-static (u8 column)
     begin: usize,
     end: usize,
     max_symbols: usize,
     prop_size: usize,
     n: usize,
     n_preds: usize,
-    prop_col_u32: []const u32,
+    prop_col_u16: []const u16,
     prop_col_u8: []const u8,
-    rtoks: []const []const ResidualToken,
+    rtoks: []const []const u8,
     counts_col: []const u16,
 ) void {
     if (!dump_pending or n < 1_000_000) return;
@@ -1176,7 +1211,7 @@ fn dumpFillCall(
     const hdr: [7]usize = .{ @as(usize, variant), begin, end, max_symbols, prop_size, col_len, n_preds };
     w.put(std.mem.sliceAsBytes(&hdr));
     if (variant == 0) {
-        w.put(std.mem.sliceAsBytes(prop_col_u32[0..@min(prop_col_u32.len, col_len)]));
+        w.put(std.mem.sliceAsBytes(prop_col_u16[0..@min(prop_col_u16.len, col_len)]));
     } else {
         w.put(prop_col_u8[0..@min(prop_col_u8.len, col_len)]);
     }
@@ -1263,7 +1298,6 @@ const CostInfo = struct {
 /// every property pass all-zero just the same.
 const PropScratch = struct {
     count_increase: []i32 = &.{},
-    extra_bits_increase: []usize = &.{},
     prop_value_used_count: []i32 = &.{},
     costs_l: []CostInfo = &.{},
     costs_r: []CostInfo = &.{},
@@ -1275,7 +1309,6 @@ const PropScratch = struct {
 
 fn freePropScratch(gpa: Allocator, s: *PropScratch) void {
     gpa.free(s.count_increase);
-    gpa.free(s.extra_bits_increase);
     gpa.free(s.prop_value_used_count);
     gpa.free(s.costs_l);
     gpa.free(s.costs_r);
@@ -1293,8 +1326,9 @@ fn freePropScratch(gpa: Allocator, s: *PropScratch) void {
 /// property lanes of a node safely (and bit-exactly) parallelizable.
 fn propFillSweep(
     tree_samples: *const TreeSamples,
-    rtoks: []const []const ResidualToken,
+    rtoks: []const []const u8,
     counts: []const i32,
+    counts_stride: usize,
     tot_extra_bits: []const usize,
     sample_counts: []const u16,
     begin: usize,
@@ -1347,10 +1381,10 @@ fn propFillSweep(
         var sweep_t0: u64 = 0;
         if (timing) fill_t0 = monoNs();
         if (prop < tree_samples.numStaticProps()) {
-            collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, s.extra_bits_increase, begin, end, max_symbols);
+            collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
         } else {
             const prop_idx = prop - tree_samples.numStaticProps();
-            collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, s.extra_bits_increase, begin, end, max_symbols);
+            collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
         }
         if (timing) {
             stat_fill_ns += monoNs() - fill_t0;
@@ -1365,16 +1399,18 @@ fn propFillSweep(
                 }
             }
         }
-        @memcpy(s.counts_above[0..max_symbols], counts[pred * max_symbols ..][0..max_symbols]);
+        @memcpy(s.counts_above[0..max_symbols], counts[pred * counts_stride ..][0..max_symbols]);
         @memset(s.counts_below[0..max_symbols], 0);
         var extra_bits_below: usize = 0;
         // last_used is excluded: neither side is empty.
         var i = first_used;
         while (i < last_used) : (i += 1) {
             if (s.prop_value_used_count[i] == 0) continue;
-            extra_bits_below += s.extra_bits_increase[i];
-            s.extra_bits_increase[i] = 0;
             const row = s.count_increase[i * max_symbols ..][0..max_symbols];
+            // Extra bits carried by this value's row (what the removed
+            // per-sample second scatter used to accumulate — the same
+            // integer sum, regrouped by symbol).
+            extra_bits_below += rowExtraBits(row, max_symbols);
             // 8-wide incremental update: above -= row, below += row,
             // row = 0. Integer SIMD is exact, so the resulting histograms
             // match the scalar reference.
@@ -1430,7 +1466,6 @@ fn propFillSweep(
     }
     // Cleanup for last_used (the row the fill wrote but the sweep never
     // consumed).
-    s.extra_bits_increase[last_used] = 0;
     for (0..max_symbols) |sym| {
         s.count_increase[last_used * max_symbols + sym] = 0;
     }
@@ -1442,9 +1477,13 @@ fn propFillSweep(
 /// scratch (disjoint from every other lane's).
 const SplitLaneJob = struct {
     tree_samples: *const TreeSamples,
-    rtoks: []const []const ResidualToken,
+    rtoks: []const []const u8,
     counts: []const i32,
-    tot_extra_bits: []const usize,
+    counts_stride: usize,
+    /// Extra-bit totals per predictor: written by the owning lane in the
+    /// rows phase (rowExtraBits over its finished row), read by every
+    /// lane's sweep after the barrier.
+    tot_extra_bits: []usize,
     sample_counts: []const u16,
     begin: usize,
     end: usize,
@@ -1453,14 +1492,65 @@ const SplitLaneJob = struct {
     node_predictor: Predictor,
     change_pred_penalty: f32,
     scratch: []PropScratch,
+    /// Lane properties by stride (`prop_lo + k * prop_stride`): the
+    /// round-robin assignment balances the cheap static-property passes
+    /// (small scatter tables) against the heavy non-static ones across
+    /// lanes, unlike the previous contiguous ranges which put both
+    /// statics on one lane.
     prop_lo: usize,
     prop_hi: usize,
+    prop_stride: usize = 1,
+    /// Counts-rows phase: the per-predictor histogram rows this lane
+    /// computes before the barrier (`pred_lo + k * pred_stride`, skipping
+    /// `pred_skip`, which the dispatching thread computed in the
+    /// preamble for the base-bits gate). All rows must exist before any
+    /// lane's sweep starts (the sweep seeds counts_above from every
+    /// predictor's row), so the lanes rendezvous on `barrier` between the
+    /// two phases; `barrier_target` is the participant count (it starts
+    /// optimistic at n_lanes and is lowered by the dispatcher if a thread
+    /// could not spawn — the barrier is monotone, so lowering it only
+    /// ever releases waiters earlier, and the dispatcher always
+    /// completes the missing lanes' work on its own thread before its
+    /// sweeps read any row).
+    pred_lo: usize = 0,
+    pred_hi: usize = 0,
+    pred_stride: usize = 1,
+    pred_skip: usize = std.math.maxInt(usize),
+    counts_root: []i32 = &.{},
+    barrier: *std.atomic.Value(u32) = undefined,
+    barrier_target: *const std.atomic.Value(u32) = undefined,
 };
 
-fn splitLaneWorker(job: *SplitLaneJob) void {
-    for (job.prop_lo..job.prop_hi) |prop| {
-        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop]);
+fn laneRows(job: *SplitLaneJob) void {
+    var pred = job.pred_lo;
+    while (pred < job.pred_hi) : (pred += job.pred_stride) {
+        if (pred == job.pred_skip) continue;
+        const rtok = job.rtoks[pred];
+        const row_base = pred * job.counts_stride;
+        for (rtok[job.begin..job.end], job.begin..job.end) |t, i| {
+            job.counts_root[row_base + t] += job.sample_counts[i];
+        }
+        job.tot_extra_bits[pred] = rowExtraBits(job.counts_root[pred * job.counts_stride ..], job.max_symbols);
     }
+}
+
+fn laneSweeps(job: *SplitLaneJob) void {
+    var prop = job.prop_lo;
+    while (prop < job.prop_hi) : (prop += job.prop_stride) {
+        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.counts_stride, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop]);
+    }
+}
+
+/// One lane: compute this lane's share of the per-node histogram rows,
+/// rendezvous at the barrier (every lane's sweep reads every row), then
+/// run this lane's property fill+sweep passes.
+fn splitLaneWorker(job: *SplitLaneJob) void {
+    laneRows(job);
+    _ = job.barrier.fetchAdd(1, .release);
+    while (job.barrier.load(.acquire) < job.barrier_target.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+    laneSweeps(job);
 }
 
 /// Port of `FindBestSplit` — greedy tree construction over the collected samples.
@@ -1503,34 +1593,40 @@ pub fn findBestSplit(
         gpa.free(scratch);
     }
     for (scratch) |*s| s.* = .{};
-    {
-        var root_max_symbols: usize = 1;
-        for (0..num_predictors) |pred| {
-            for (tree_samples.rTokens(pred)) |rt| {
-                const t: usize = @as(usize, rt.tok) + 1;
-                if (t > root_max_symbols) root_max_symbols = t;
-            }
-        }
-        for (scratch, 0..) |*s, prop| {
-            const prop_size = tree_samples.numPropertyValues(prop);
-            s.count_increase = try gpa.alloc(i32, prop_size * root_max_symbols);
-            @memset(s.count_increase, 0);
-            s.extra_bits_increase = try gpa.alloc(usize, prop_size);
-            @memset(s.extra_bits_increase, 0);
-            s.prop_value_used_count = try gpa.alloc(i32, prop_size);
-            @memset(s.prop_value_used_count, 0);
-            s.costs_l = try gpa.alloc(CostInfo, prop_size);
-            s.costs_r = try gpa.alloc(CostInfo, prop_size);
-            s.counts_above = try gpa.alloc(i32, root_max_symbols);
-            s.counts_below = try gpa.alloc(i32, root_max_symbols);
+    var root_max_symbols: usize = 1;
+    for (0..num_predictors) |pred| {
+        for (tree_samples.rTokens(pred)) |t| {
+            const t1: usize = @as(usize, t) + 1;
+            if (t1 > root_max_symbols) root_max_symbols = t1;
         }
     }
+    for (scratch, 0..) |*s, prop| {
+        const prop_size = tree_samples.numPropertyValues(prop);
+        s.count_increase = try gpa.alloc(i32, prop_size * root_max_symbols);
+        @memset(s.count_increase, 0);
+        s.prop_value_used_count = try gpa.alloc(i32, prop_size);
+        @memset(s.prop_value_used_count, 0);
+        s.costs_l = try gpa.alloc(CostInfo, prop_size);
+        s.costs_r = try gpa.alloc(CostInfo, prop_size);
+        s.counts_above = try gpa.alloc(i32, root_max_symbols);
+        s.counts_below = try gpa.alloc(i32, root_max_symbols);
+    }
 
-    // Node bookkeeping buffers (counts of the node's own token range).
-    var counts_buf: std.ArrayList(i32) = .empty;
-    defer counts_buf.deinit(gpa);
+    // Per-node histogram scratch, sized once at the root's bounds and
+    // reused by every node (the per-predictor rows are strided by
+    // root_max_symbols; a node's own tokens all lie below its own
+    // max_symbols <= root_max_symbols, so the row tail stays zero and
+    // every [0..max_symbols] slice below is exactly the node's histogram).
+    // This removes the per-node ArrayList resize + memset churn and lets
+    // the histogram/extra-bit totals be built in the same single pass
+    // that computes max_symbols (two passes saved per node).
+    const counts_stride: usize = root_max_symbols;
+    var counts_root = try gpa.alloc(i32, counts_stride * num_predictors);
+    defer gpa.free(counts_root);
     var tot_extra_buf: std.ArrayList(usize) = .empty;
     defer tot_extra_buf.deinit(gpa);
+    try tot_extra_buf.resize(gpa, num_predictors);
+    const tot_extra_bits = tot_extra_buf.items;
     // The per-sample multiplicity / property columns, hoisted out of the
     // per-node passes (single indirection instead of double).
     const sample_counts = tree_samples.sample_counts.items;
@@ -1544,7 +1640,7 @@ pub fn findBestSplit(
     // are exactly the sequential form's; only wall time differs.
     // `--timing` keeps the sequential form so the per-phase profile and
     // the fill trace stay single-threaded and additive.
-    const kSplitLaneMinRange: usize = 8192;
+    const kSplitLaneMinRange: usize = 512;
     const kMaxSplitLanes: usize = 4;
     const cpu_hint: usize = std.Thread.getCpuCount() catch 1;
     const n_lanes: usize = @min(@min(num_properties, @max(1, cpu_hint)), kMaxSplitLanes);
@@ -1578,42 +1674,46 @@ pub fn findBestSplit(
         var best_split_nonstatic = SplitInfo{};
         var best_split_nowp = SplitInfo{};
 
-        // Maximum number of tokens in the range.
+        // Per-node max-scan + the node-predictor's histogram row (needed
+        // for the base-bits gate). The remaining rows are computed either
+        // by the lanes (before the barrier, in parallel — see
+        // SplitLaneJob) or inline on the sequential path. The rows live
+        // in the root-sized persistent scratch, strided by
+        // root_max_symbols; the row tail beyond max_symbols stays zero,
+        // so downstream [0..max_symbols] slices see exactly the node's
+        // histogram. Extra-bit totals derive from the finished rows
+        // (`rowExtraBits`). The max-scan stays its own pass so LLVM
+        // vectorizes it; the histogram pass is the multiplicity-weighted
+        // scatter.
+        @memset(counts_root[0 .. counts_stride * num_predictors], 0);
         var max_symbols: usize = 0;
         for (0..num_predictors) |pred| {
             const rtok = tree_samples.rTokens(pred);
-            for (rtok[begin..end]) |rt| {
-                const tok: usize = @as(usize, rt.tok) + 1;
-                if (tok > max_symbols) max_symbols = tok;
+            var m: usize = 0;
+            for (rtok[begin..end]) |t| {
+                const t1: usize = @as(usize, t) + 1;
+                if (t1 > m) m = t1;
             }
+            if (m > max_symbols) max_symbols = m;
         }
-
-        try counts_buf.resize(gpa, max_symbols * num_predictors);
-        @memset(counts_buf.items, 0);
-        const counts = counts_buf.items;
-        try tot_extra_buf.resize(gpa, num_predictors);
-        @memset(tot_extra_buf.items, 0);
-        const tot_extra_bits = tot_extra_buf.items;
-        for (0..num_predictors) |pred| {
-            var extra_bits: usize = 0;
-            const rtok = tree_samples.rTokens(pred);
-            for (rtok[begin..end], begin..end) |rt, i| {
-                const cnt = sample_counts[i];
-                const eb = @as(usize, rt.nbits) * cnt;
-                counts[pred * max_symbols + rt.tok] += @intCast(cnt);
-                extra_bits += eb;
+        const node_pred_index = tree_samples.predictorIndex(tree.items[pos].predictor);
+        {
+            const rtok = tree_samples.rTokens(node_pred_index);
+            const row_base = node_pred_index * counts_stride;
+            for (rtok[begin..end], begin..end) |t, i| {
+                counts_root[row_base + t] += sample_counts[i];
             }
-            tot_extra_bits[pred] = extra_bits;
+            tot_extra_buf.items[node_pred_index] = rowExtraBits(counts_root[node_pred_index * counts_stride ..], max_symbols);
         }
-        if (timing) stat_sample_passes += (end - begin) * num_predictors * 2;
+        const counts = counts_root;
+        if (timing) stat_sample_passes += (end - begin) * num_predictors;
         // Per-predictor token columns, hoisted once per node.
-        var rtoks: [options.kNumModularEncoderPredictors][]const ResidualToken = undefined;
+        var rtoks: [options.kNumModularEncoderPredictors][]const u8 = undefined;
         for (0..num_predictors) |pred| rtoks[pred] = tree_samples.rTokens(pred);
 
         var base_bits: f32 = undefined;
         {
-            const pred = tree_samples.predictorIndex(tree.items[pos].predictor);
-            base_bits = estimateBits(counts[pred * max_symbols ..], max_symbols) + @as(f32, @floatFromInt(tot_extra_bits[pred]));
+            base_bits = estimateBits(counts[node_pred_index * counts_stride ..], max_symbols) + @as(f32, @floatFromInt(tot_extra_buf.items[node_pred_index]));
         }
 
         var best: *SplitInfo = &best_split_nonstatic;
@@ -1662,23 +1762,34 @@ pub fn findBestSplit(
             // Phase (a+b): per-property histogram + fill + sweep, into the
             // per-property scratch. Big nodes run the properties on lanes
             // (bit-exact — see the PropScratch/propFillSweep notes); small
-            // or profiled nodes run them inline.
+            // or profiled nodes run them inline. A lane computes its share
+            // of the per-predictor histogram rows FIRST (the node's
+            // remaining rows — the node predictor's own row was already
+            // computed in the preamble for the base-bits gate), then
+            // rendezvous at the barrier (every sweep reads every row), then
+            // runs its property passes — so both the histogram phase and
+            // the fill/sweep phase are parallel, and the sequential
+            // per-node preamble is down to the max-scan plus one row.
             if (lanes_possible and end - begin >= kSplitLaneMinRange) {
                 var jobs: [kMaxSplitLanes]SplitLaneJob = undefined;
                 var threads: [kMaxSplitLanes]std.Thread = undefined;
                 var spawned: usize = 0;
-                var n_lanes_actual: usize = 0;
                 var failed: [kMaxSplitLanes]usize = undefined;
                 var n_failed: usize = 0;
-                const lane_size = (num_properties + n_lanes - 1) / n_lanes;
+                var barrier = std.atomic.Value(u32).init(0);
+                var barrier_target = std.atomic.Value(u32).init(@intCast(n_lanes));
                 {
-                    var lo: usize = 0;
-                    while (lo < num_properties) : (lo += lane_size) {
-                        const hi = @min(num_properties, lo + lane_size);
-                        jobs[n_lanes_actual] = .{
+                    // Round-robin for both dimensions: lane k takes
+                    // properties k, k+n_lanes, ... and histogram rows k,
+                    // k+n_lanes, ... — the cheap static passes spread
+                    // across lanes and the row shares stay balanced.
+                    var lane: usize = 0;
+                    while (lane < n_lanes) : (lane += 1) {
+                        jobs[lane] = .{
                             .tree_samples = tree_samples,
                             .rtoks = &rtoks,
                             .counts = counts,
+                            .counts_stride = counts_stride,
                             .tot_extra_bits = tot_extra_bits,
                             .sample_counts = sample_counts,
                             .begin = begin,
@@ -1688,13 +1799,20 @@ pub fn findBestSplit(
                             .node_predictor = tree.items[pos].predictor,
                             .change_pred_penalty = change_pred_penalty,
                             .scratch = scratch,
-                            .prop_lo = lo,
-                            .prop_hi = hi,
+                            .prop_lo = lane,
+                            .prop_hi = num_properties,
+                            .prop_stride = n_lanes,
+                            .pred_lo = lane,
+                            .pred_hi = num_predictors,
+                            .pred_stride = n_lanes,
+                            .pred_skip = node_pred_index,
+                            .counts_root = counts_root,
+                            .barrier = &barrier,
+                            .barrier_target = &barrier_target,
                         };
-                        n_lanes_actual += 1;
                     }
                 }
-                for (1..n_lanes_actual) |lane| {
+                for (1..n_lanes) |lane| {
                     threads[spawned] = std.Thread.spawn(.{}, splitLaneWorker, .{&jobs[lane]}) catch {
                         failed[n_failed] = lane;
                         n_failed += 1;
@@ -1702,12 +1820,36 @@ pub fn findBestSplit(
                     };
                     spawned += 1;
                 }
-                splitLaneWorker(&jobs[0]);
-                for (failed[0..n_failed]) |lane| splitLaneWorker(&jobs[lane]);
+                // Only this thread plus the successfully spawned workers
+                // rendezvous; the dispatcher finishes any failed lane's
+                // work itself, so all rows still exist before any sweep.
+                barrier_target.store(@intCast(spawned + 1), .release);
+                // Lane 0 (this thread): rows, rendezvous, sweeps.
+                laneRows(&jobs[0]);
+                _ = barrier.fetchAdd(1, .release);
+                // Failed lanes' rows happen on this thread before the
+                // rendezvous so the spawned workers' sweeps see them too.
+                for (failed[0..n_failed]) |lane| laneRows(&jobs[lane]);
+                while (barrier.load(.acquire) < barrier_target.load(.acquire)) {
+                    std.atomic.spinLoopHint();
+                }
+                laneSweeps(&jobs[0]);
+                for (failed[0..n_failed]) |lane| laneSweeps(&jobs[lane]);
                 for (threads[0..spawned]) |t| t.join();
             } else {
+                // Sequential: the remaining histogram rows, then the
+                // property passes (the original single-thread form).
+                for (0..num_predictors) |pred| {
+                    if (pred == node_pred_index) continue;
+                    const rtok = tree_samples.rTokens(pred);
+                    const row_base = pred * counts_stride;
+                    for (rtok[begin..end], begin..end) |t, i| {
+                        counts_root[row_base + t] += sample_counts[i];
+                    }
+                    tot_extra_bits[pred] = rowExtraBits(counts_root[pred * counts_stride ..], max_symbols);
+                }
                 for (0..num_properties) |prop| {
-                    propFillSweep(tree_samples, &rtoks, counts, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop]);
+                    propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop]);
                 }
             }
 

@@ -1104,6 +1104,109 @@ const FrameEncoder = struct {
         // AC groups: one section per (pass, group), each carrying the
         // channels whose min-shift falls inside the pass bracket
         // (libjxl enc_modular.cc per-pass AddModularGroupImage).
+        //
+        // The per-group work (a rect copy out of the read-only full image
+        // plus the group's own local-transform search) is independent of
+        // every other group, so multi-group frames run it on lanes
+        // (min(4, cpus) workers over an atomic job index) and append the
+        // results in the original order — the produced StreamData set is
+        // identical to the sequential form, so the codestream is unchanged
+        // and only wall time differs. `--timing` keeps the sequential form
+        // so the per-stage profile stays additive.
+        const total_group_jobs = num_passes * fd.num_groups + fd.num_dc_groups;
+        if (!timing and total_group_jobs >= 4) {
+            const Job = struct {
+                const Desc = struct {
+                    min_shift: i32,
+                    max_shift: i32,
+                    rect: stream.Rect,
+                    stream_id: usize,
+                    sec_index: usize,
+                };
+                enc: *FrameEncoder,
+                descs: []Desc,
+                results: []?StreamData,
+                next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+                failed: ?anyerror = null,
+                fn run(job: *@This()) void {
+                    while (true) {
+                        const i = job.next.fetchAdd(1, .monotonic);
+                        if (i >= job.descs.len) return;
+                        const d = job.descs[i];
+                        const gi = job.enc.buildGroupImage(d.rect, d.min_shift, d.max_shift) catch |err| {
+                            if (job.failed == null) job.failed = err;
+                            continue;
+                        };
+                        if (gi == null) {
+                            job.results[i] = null;
+                            continue;
+                        }
+                        var sd = StreamData.init(job.enc.allocator, gi.?, d.stream_id, d.sec_index);
+                        sd.wp_header = job.enc.applyLocalTransforms(&sd.image, &sd.transform_list) catch |err| {
+                            if (job.failed == null) job.failed = err;
+                            sd.deinit();
+                            continue;
+                        };
+                        job.results[i] = sd;
+                    }
+                }
+            };
+            const descs = self.allocator.alloc(Job.Desc, total_group_jobs) catch |err| return err;
+            defer self.allocator.free(descs);
+            const results = self.allocator.alloc(?StreamData, total_group_jobs) catch |err| {
+                self.allocator.free(descs);
+                return err;
+            };
+            defer self.allocator.free(results);
+            @memset(results, null);
+            {
+                var ji: usize = 0;
+                for (0..num_passes) |pass| {
+                    var min_shift: i32 = 0;
+                    var max_shift: i32 = 0;
+                    self.frame.passes.getDownsamplingBracket(pass, &min_shift, &max_shift);
+                    for (0..fd.num_groups) |g| {
+                        descs[ji] = .{
+                            .min_shift = min_shift,
+                            .max_shift = max_shift,
+                            .rect = fd.modularGroupRect(g),
+                            .stream_id = stream.ModularStreamId.modularAC(g, pass).id(fd),
+                            .sec_index = toc_mod.acGroupIndex(pass, g, fd.num_groups, fd.num_dc_groups),
+                        };
+                        ji += 1;
+                    }
+                }
+                for (0..fd.num_dc_groups) |g| {
+                    descs[ji] = .{
+                        .min_shift = 3,
+                        .max_shift = 1000,
+                        .rect = fd.modularDcGroupRect(g),
+                        .stream_id = stream.ModularStreamId.modularDC(g).id(fd),
+                        .sec_index = 1 + g,
+                    };
+                    ji += 1;
+                }
+            }
+            var job = Job{ .enc = self, .descs = descs, .results = results };
+            const n_lanes = @min(@min(4, total_group_jobs), std.Thread.getCpuCount() catch 1);
+            if (n_lanes > 1) {
+                var threads: [3]std.Thread = undefined;
+                var spawned: usize = 0;
+                for (1..n_lanes) |_| {
+                    threads[spawned] = std.Thread.spawn(.{}, Job.run, .{&job}) catch continue;
+                    spawned += 1;
+                }
+                Job.run(&job);
+                for (threads[0..spawned]) |t| t.join();
+            } else {
+                Job.run(&job);
+            }
+            if (job.failed) |err| return err;
+            for (results) |maybe_sd| {
+                if (maybe_sd) |sd| try self.group_streams.append(self.allocator, sd);
+            }
+            return;
+        }
         for (0..num_passes) |pass| {
             var min_shift: i32 = 0;
             var max_shift: i32 = 0;
