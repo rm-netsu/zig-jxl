@@ -208,9 +208,12 @@ patterns).
 
 Reference patches (spec §6.10.3) are implemented end-to-end for both
 domains (encoder `--patches -1|0|1`, decoder, animations for the
-modular path; see CHANGES.md §34-36): repeated fragments are coded
-once in a `kReferenceOnly` frame saved into slot 3 before the color
-transform and blended back with kAdd. Integer samples of any bit
+modular path; see the patches rounds in `devlog/` —
+`2026-11-18-round-08-effort-ladder-toc-encode.md` (§34),
+`2026-11-18-round-10-fp16-patches.md` (§35) and
+`2026-11-18-round-11-lossy-vardct-patches.md` (§36)): repeated
+fragments are coded once in a `kReferenceOnly` frame saved into slot 3
+before the color transform and blended back with kAdd. Integer samples of any bit
 depth <= 16 **and fp16 float samples** (byte-compatible with libjxl
 in both directions; hostile fp16 inputs fail the encode exactly like
 libjxl) on the modular side, and the **lossy VarDCT path** (`-d D`:
@@ -268,8 +271,8 @@ patches, and two streaming-API multi-histogram files produced with
 
 ## Progressive lossy VarDCT
 
-- **Progressive lossy VarDCT is implemented both directions** (CHANGES.md
-  §47-51): decoding of every `cjxl -d D -p` / `--progressive_dc 1|2` /
+- **Progressive lossy VarDCT is implemented both directions**
+  (`devlog/2026-12-08-progressive-lossy-vardct.md`, §47-51): decoding of every `cjxl -d D -p` / `--progressive_dc 1|2` /
   `--qprogressive_ac` / `--progressive_ac` file — kDCFrame DC frames
   (the modular innermost shape and the VarDCT frames of the 2-level
   pyramid, any group size, the 3-pass squeeze shape cjxl's `-p` writes

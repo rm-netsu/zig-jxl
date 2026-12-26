@@ -292,7 +292,7 @@ test "lossy: linear float decode output" {
 
 // ---------------------------------------------------------------------------
 // The render-pipeline completion round: EPF, VarDCT upsampling, noise
-// (see CHANGES.md round 12).
+// (see devlog/2026-11-29-lossy-pipeline-epf-upsampling-noise.md).
 // ---------------------------------------------------------------------------
 
 fn encodeLossyBytesOpts(

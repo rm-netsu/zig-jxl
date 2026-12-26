@@ -186,11 +186,13 @@ the encoder's ratio advantage comes from the full 14-predictor Variable
 tree trained over every pixel — the optimization round makes that policy
 1.8x cheaper instead of trading it away.
 
-What changed (all in `CHANGES.md` §N+9): fused single-pass tree-sample
-gathering with dedup-before-append; `FindBestSplit` scratch buffers
-hoisted out of the node loop; exact 8-lane `estimateBits`/`FastLog2f`
-(the f32 accumulation order is preserved, so split decisions are
-bit-identical); a comptime LUT for the `EstimateCost` context scan; an
+What changed (all in
+`devlog/2026-12-13-lossless-encode-speedup-bit-identical.md`, §N+9): fused
+single-pass tree-sample gathering with dedup-before-append; `FindBestSplit`
+scratch buffers hoisted out of the node loop; exact 8-lane
+`estimateBits`/`FastLog2f` (the f32 accumulation order is preserved, so
+split decisions are bit-identical); a comptime LUT for the `EstimateCost`
+context scan; an
 interior no-edge-cases fast path for training/tokenization/decoding;
 exact token-list capacity reservation; the input pixel buffer and the
 group-covered full-image planes freed as soon as they are dead.
@@ -321,9 +323,10 @@ previous files predated the sampling round and are superseded by it.
 
 ## Parallel split lanes + peak-RAM rounds (bit-identical)
 
-The round after §N+11 (CHANGES.md N+12) attacked the two remaining
-lossless-path costs with the output bits pinned: the FindBestSplit fill
-(CPU) and the patch-search / entropy-stage peaks (RAM). Images below are
+The round after §N+11
+(`devlog/2026-12-20-parallel-split-lanes-peak-ram.md`) attacked the two
+remaining lossless-path costs with the output bits pinned: the FindBestSplit
+fill (CPU) and the patch-search / entropy-stage peaks (RAM). Images below are
 the 7-image private corpus, identified by the SHA-256 prefix of each
 source PNG (no filenames).
 
@@ -364,13 +367,14 @@ untouched — §N+11's measured floor stands.
 ## 8-byte tokens + exact capacity + page-allocated patch scratch (bit-identical)
 
 Driven by a new live-set profiler (a counting allocator reporting the
-requested live bytes at each `--timing` stage boundary; see CHANGES.md
-N+13): on the 10 MP reference image the tokenize-stage live set was
-393 MiB — the token block itself, at 12 B per element where libjxl's
-Token is 8 B, and with +50% ArrayList capacity slack over the exact
-18.7 M tokens. The fixes, all bit-identical by construction and
-corpus-verified: the `is_lz77_length` flag packed into bit 31 of
-`context` (Token 12 → 8 B, both mirror types in lockstep), the
+requested live bytes at each `--timing` stage boundary; see
+`devlog/2026-12-20-byte-tokens-patch-scratch.md`): on the 10 MP reference
+image the tokenize-stage live set was 393 MiB — the token block itself,
+at 12 B per element where libjxl's Token is 8 B, and with +50% ArrayList
+capacity slack over the exact 18.7 M tokens. The fixes, all bit-identical
+by construction and corpus-verified: the `is_lz77_length` flag packed
+into bit 31 of `context` (Token 12 → 8 B, both mirror types in lockstep),
+the
 per-stream reservations switched to `ensureTotalCapacityPrecise` (the
 count is exact; no growth realloc ever runs), and the patch-search
 transients (flood-fill background, visited/is_background maps, the
@@ -407,12 +411,13 @@ process peak dropped to ~21 MB (mmap'd transients).
 
 ## Round 3 rebased: stream-plane frees, palette-scan dedup, writeFrame/entropy timing, LZ77-adoption ownership fix (bit-identical)
 
-The round-3 resource work rebased onto the current history (CHANGES.md
-N+14): what the earlier rounds did not already carry is the per-stream
-plane freeing (a stream's channel planes drop right after its
-tokenization, capping the pixel+token coexistence at one stream), the
-palette budgeting scan reuse (`minmax_hint` — the second full-channel
-rescan is gone), the `wf:*`/`hist:*`/`hc:*` timing granularity plus a
+The round-3 resource work rebased onto the current history
+(`devlog/2026-12-20-lossless-resources-round3-rebased.md`): what the earlier
+rounds did not already carry is the per-stream plane freeing (a stream's
+channel planes drop right after its tokenization, capping the
+pixel+token coexistence at one stream), the palette budgeting scan reuse
+(`minmax_hint` — the second full-channel rescan is gone), the
+`wf:*`/`hist:*`/`hc:*` timing granularity plus a
 final `peak-rss` line, and the ownership fix of the LZ77-adoption path
 in `writeFrame` (live views; the copied list headers previously dangled
 on adoption).

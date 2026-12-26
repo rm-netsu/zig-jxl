@@ -12,8 +12,9 @@
 //!   gamma_i += cbrt(bias);  mixed_i = gamma_i^3 - bias
 //!   linear = kDefaultInverseOpsinAbsorbanceMatrix * mixed
 //! (libjxl writes the cbrt terms via its fast `CubeRootAndAdd`; this port
-//! uses the accurate cube root — an encoder-side choice, see CHANGES.md
-//! §36; the decoder-side arithmetic keeps libjxl's f32/FMA operation order
+//! uses the accurate cube root — an encoder-side choice, see
+//! devlog/2026-11-18-round-11-lossy-vardct-patches.md (§36); the
+//! decoder-side arithmetic keeps libjxl's f32/FMA operation order
 //! so decoded values track djxl to ~1 ulp per stage.)
 //!
 //! The sRGB transfer functions use the exact IEC 61966-2-1 curve (libjxl's
