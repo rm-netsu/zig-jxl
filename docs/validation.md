@@ -6,7 +6,7 @@ in `validation/`.
 
 ## In-tree tests
 
-`zig build test` runs 204 tests (plus 26 + 22 + 65 + 24 + 11 in the
+`zig build test` runs 205 tests (plus 26 + 22 + 66 + 24 + 11 in the
 jxl-bits / jxl-entropy / jxl-modular / jxl-headers / jxl-patches
 packages): unit tests per module plus image roundtrips (solid/gradient/
 noise × 8/16-bit × gray/RGB/alpha × single/multi-group), float roundtrips
