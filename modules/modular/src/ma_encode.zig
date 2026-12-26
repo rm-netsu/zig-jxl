@@ -1137,6 +1137,10 @@ var stat_estimate_calls: usize = 0;
 var stat_symbol_steps: usize = 0;
 var stat_sample_passes: usize = 0;
 var stat_fill_iters: usize = 0;
+/// Fill volume avoided by the constant-property fast exit of
+/// `propFillSweep` (the per-predictor passes that would have run over the
+/// node's samples only to feed a sweep with zero steps).
+var stat_skipped_fill_iters: usize = 0;
 var dump_pending: bool = true;
 // Phase wall-clock accumulators (CLOCK_MONOTONIC), development aid only.
 var stat_hist_ns: u64 = 0;
@@ -1250,7 +1254,7 @@ fn printSplitStats() void {
             return ns / std.time.ns_per_ms;
         }
     }.f;
-    std.debug.print("[timing] split: nodes={d} fill_iters={d} fill_ms={d} sweep_steps={d} symbol_steps={d} sweep_ms={d} hist_ms={d} sample_passes={d}\n", .{ stat_nodes, stat_fill_iters, ms(stat_fill_ns), stat_sweep_steps, stat_symbol_steps, ms(stat_sweep_ns), ms(stat_hist_ns), stat_sample_passes });
+    std.debug.print("[timing] split: nodes={d} fill_iters={d} skipped_fill_iters={d} fill_ms={d} sweep_steps={d} symbol_steps={d} sweep_ms={d} hist_ms={d} sample_passes={d}\n", .{ stat_nodes, stat_fill_iters, stat_skipped_fill_iters, ms(stat_fill_ns), stat_sweep_steps, stat_symbol_steps, ms(stat_sweep_ns), ms(stat_hist_ns), stat_sample_passes });
     if (traceOn()) {
         const labels = [5][]const u8{ "<16KB  ", "16-48KB", "48-192 ", "192-768", ">=768KB" };
         for (labels, 0..) |label, b| {
@@ -1267,6 +1271,7 @@ fn printSplitStats() void {
     stat_symbol_steps = 0;
     stat_sample_passes = 0;
     stat_fill_iters = 0;
+    stat_skipped_fill_iters = 0;
     stat_hist_ns = 0;
     stat_fill_ns = 0;
     stat_sweep_ns = 0;
@@ -1365,6 +1370,27 @@ fn propFillSweep(
         }
     }
     if (timing) stat_hist_ns += monoNs() - hist_t0;
+
+    // Constant-property fast exit: when every sample of the node carries
+    // the same property value (first_used == last_used), the sweep loop
+    // below runs zero iterations — the split candidate set of this
+    // property is empty — and the fill's rows are written only to be
+    // re-zeroed. Skipping the per-predictor fill+sweep pass entirely is
+    // therefore bit-identical by construction (the sequential fold also
+    // skips the property: `first_used >= last_used`). This is the common
+    // case, not an edge: the static channel/group properties become
+    // constant in every descendant of a split on them (and they split
+    // early — they head the property order), and palette/flat-art
+    // regions make non-static properties constant too.
+    if (first_used >= last_used) {
+        // Still publish the (equal) bounds: the sequential fold's own
+        // guard must see them for THIS node, not a stale pair from an
+        // earlier node's pass on the same property scratch.
+        s.first_used = first_used;
+        s.last_used = last_used;
+        if (timing) stat_skipped_fill_iters += (end - begin) * num_predictors;
+        return;
+    }
 
     @memset(s.costs_l[0..prop_size], CostInfo{});
     @memset(s.costs_r[0..prop_size], CostInfo{});

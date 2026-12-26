@@ -53,6 +53,7 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-20 | [resource round 3, rebased](devlog/2026-12-20-lossless-resources-round3-rebased.md) | §N+14 — stream-plane frees, palette-scan dedup, LZ77-adoption ownership fix |
 | 2026-12-21 | [lighter MA-tree training](devlog/2026-12-21-ma-tree-training-encode-round.md) | — parallel split + group streams, tok-only training storage; bit-identical output |
 | 2026-12-21 | [patch-search transients](devlog/2026-12-21-patch-search-transients.md) | — search queue and DFS stack packed to 4-byte offsets |
+| 2026-12-27 | [FindBestSplit constant-property fill skip](devlog/2026-12-27-findbestsplit-constant-prop-skip.md) | — skip the fill+sweep when a property is single-valued in the node; −20% fill volume, −11% encode wall, bit-identical output |
 
 ## Housekeeping
 
