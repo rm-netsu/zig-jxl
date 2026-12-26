@@ -1,26 +1,31 @@
 # zig-jxl
 
-A minimal **lossless JPEG XL (ISO/IEC 18181-1) codec in Zig 0.16**, built from
-two bit-exact ports of libjxl v0.12.0 building blocks (the full ANS/prefix
-entropy stack and the MA-tree/predictor stack) plus hand-written header,
-container, framing and pipeline code.
+An attempt to implement a **reusable JPEG XL (ISO/IEC 18181-1) codec
+library natively in Zig 0.16**. The project started as a minimal lossless
+codec and that modular lossless path remains the priority core, but the
+library has grown well past it. The codec layers are independently
+consumable Zig packages, built from two bit-exact ports of libjxl v0.12.0
+building blocks (the full ANS/prefix entropy stack and the MA-tree/
+predictor stack) plus hand-written header, container, framing and pipeline
+code; `jxltool` is a thin CLI front-end over the packages.
 
-Scope: the **modular lossless roundtrip path with encoder-side transforms**
-(the full cjxl effort ladder `--effort 1..10`: channel/global/group palettes,
-the local RCT search, the Squeeze transform with `-R 1`, and the slower-tier
-cost-based heuristics — palette reverts, the weighted-predictor mode search
-and wide property sets of kKitten/kTortoise/kGlacier), **progressive
-lossless codestreams** (multi-pass modular frames, both directions), **TOC
-permutations** (`--group_order=1`, both directions), **float samples**
-(PFM fp32/fp16 HDR input and output), **embedded ICC profiles**,
-**animations** (multi-frame modular codestreams: crops, reference frames,
-all blend modes, progressive frames included), **reference patches**
-(`--patches`, spec §6.10.3, both domains incl. the fp16 and lossy VarDCT
-subsets), **lossy VarDCT** (the DCT-8 XYB encode subset and the **full
-pixel decoder** — every AC strategy, varblocks, adaptive quantization,
-EPF, upsampling, noise; default cjxl lossy files decode pixel-exactly to
-float noise), **progressive lossy** both directions, and the **lossless
-JPEG transcode path** (JPEG → JXL → byte-exact JPEG).
+Current scope: the **modular lossless roundtrip path with encoder-side
+transforms** (the full cjxl effort ladder `--effort 1..10`: channel/global/
+group palettes, the local RCT search, the Squeeze transform with `-R 1`,
+and the slower-tier cost-based heuristics — palette reverts, the
+weighted-predictor mode search and wide property sets of kKitten/
+kTortoise/kGlacier), **progressive lossless codestreams** (multi-pass
+modular frames, both directions), **TOC permutations** (`--group_order=1`,
+both directions), **float samples** (PFM fp32/fp16 HDR input and output),
+**embedded ICC profiles**, **animations** (multi-frame modular codestreams:
+crops, reference frames, all blend modes, progressive frames included),
+**reference patches** (`--patches`, spec §6.10.3, both domains incl. the
+fp16 and lossy VarDCT subsets), **lossy VarDCT** (the DCT-8 XYB encode
+subset and the **full pixel decoder** — every AC strategy, varblocks,
+adaptive quantization, EPF, upsampling, noise; default cjxl lossy files
+decode pixel-exactly to float noise), **progressive lossy** both
+directions, and the **lossless JPEG transcode path** (JPEG → JXL →
+byte-exact JPEG).
 
 The architecture mirrors libjxl's module layout; the remaining features
 have obvious extension points. See [docs/features.md](docs/features.md)
@@ -60,6 +65,9 @@ src/
   main.zig   `jxltool` CLI front-end
 docs/        feature walkthroughs, CLI reference, validation notes and the
              lossless benchmark log (this directory)
+devlog/      per-change engineering reports — one atomic file per logical
+             change: what was done, why this form, alternatives rejected,
+             measurements
 ```
 
 ## Build
@@ -69,7 +77,7 @@ zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
                      # jxl-modular, jxl-headers, jxl-patches — each with
                      # its own `zig build test`; PNG I/O via the zig-png
                      # dependency, pinned in build.zig.zon)
-zig build test       # 204 tests (see docs/validation.md)
+zig build test       # 205 tests (see docs/validation.md)
 zig build -Doptimize=ReleaseFast   # release build (the Debug default is
                      # ~5x slower at identical output)
 ```
@@ -150,7 +158,7 @@ Full detail: [docs/features.md](docs/features.md).
 
 ## Testing
 
-`zig build test` runs 204 in-tree tests (roundtrips, ANS stress, JPEG
+`zig build test` runs 205 in-tree tests (roundtrips, ANS stress, JPEG
 corpora, patches, floats, animations, progressive). External
 cross-validation against `cjxl`/`djxl` covers the effort ladder, float
 samples, progressive, ICC, animations, the JPEG transcode, the lossy
