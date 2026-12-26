@@ -730,6 +730,28 @@ fn timingStageEnd(name: []const u8, t0: ?u64) void {
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
 }
 
+/// Temporary measurement aid: current RSS (MiB) from /proc/self/statm
+/// (raw syscall; no Io handle is threaded down to this depth).
+fn timingCurrentRssMiB() usize {
+    var buf: [128]u8 = undefined;
+    const fd = std.os.linux.open("/proc/self/statm", .{ .ACCMODE = .RDONLY }, 0);
+    if (fd < 0) return 0;
+    defer _ = std.os.linux.close(@intCast(fd));
+    const n = std.os.linux.read(@intCast(fd), &buf, buf.len);
+    if (n <= 0) return 0;
+    // statm: size resident shared ... — resident is field 2, pages.
+    var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
+    _ = it.next();
+    const resident = it.next() orelse return 0;
+    const pages = std.fmt.parseInt(usize, resident, 10) catch return 0;
+    return pages * 4 / 1024;
+}
+
+fn timingRssPoint(name: []const u8) void {
+    if (!timing) return;
+    std.debug.print("[timing] rss at {s}: {d} MiB\n", .{ name, timingCurrentRssMiB() });
+}
+
 
 pub const TrainStream = struct {
     image: *const Image,
@@ -810,6 +832,8 @@ pub fn trainTree(
         }
     }
     timingStageEnd("train:gather_tree_data", t_gather);
+    timingRssPoint("train:gather_end");
+    if (timing) std.debug.print("[timing] train:samples: distinct={d} total={d} columns={d} MiB dedup={d} MiB\n", .{ ts.numDistinctSamples(), ts.numSamples(), ts.storageBytes() / (1024 * 1024), ts.dedup_table.items.len * 4 / (1024 * 1024) });
 
     var tree = ma.Tree.empty;
     errdefer tree.deinit(allocator);
@@ -838,6 +862,7 @@ pub fn trainTree(
         &tree,
     );
     timingStageEnd("train:compute_best_tree", t_split);
+    timingRssPoint("train:split_end");
     return tree;
 }
 

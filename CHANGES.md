@@ -54,6 +54,7 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-21 | [lighter MA-tree training](devlog/2026-12-21-ma-tree-training-encode-round.md) | — parallel split + group streams, tok-only training storage; bit-identical output |
 | 2026-12-21 | [patch-search transients](devlog/2026-12-21-patch-search-transients.md) | — search queue and DFS stack packed to 4-byte offsets |
 | 2026-12-27 | [FindBestSplit constant-property fill skip](devlog/2026-12-27-findbestsplit-constant-prop-skip.md) | — skip the fill+sweep when a property is single-valued in the node; −20% fill volume, −11% encode wall, bit-identical output |
+| 2026-12-27 | [precise training reservations + instrumentation](devlog/2026-12-27-precise-training-reservations-instrumentation.md) | — exact column capacity (−14 MiB requested), split sub-phase timers, gather RSS points, big-alloc tracer; the gather-phase peak composition established |
 
 ## Housekeeping
 

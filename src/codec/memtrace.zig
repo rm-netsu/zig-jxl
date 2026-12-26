@@ -70,6 +70,14 @@ pub const Counter = struct {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const child = self.child;
         const mem = child.vtable.alloc(child.ptr, len, alignment, ret_addr) orelse return null;
+        if (len >= 4 * 1024 * 1024) {
+            var buf: [128]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "[mem] big alloc {d} MiB at 0x{x}\n", .{ len / (1024 * 1024), ret_addr }) catch return mem;
+            if (log_fd < 0) {
+                log_fd = std.posix.openat(std.posix.AT.FDCWD, "/tmp/zjxl-mem.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644) catch return mem;
+            }
+            _ = std.os.linux.write(log_fd, line.ptr, line.len);
+        }
         _ = live_bytes.fetchAdd(len, .monotonic);
         _ = live_allocs.fetchAdd(1, .monotonic);
         return mem;

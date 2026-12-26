@@ -304,6 +304,14 @@ pub const TreeSamples = struct {
     pub fn numSamples(self: *const TreeSamples) usize {
         return self.num_samples;
     }
+    /// Requested bytes of the per-distinct-sample columns (measurement aid).
+    pub fn storageBytes(self: *const TreeSamples) usize {
+        var n: usize = self.sample_counts.items.len; // counts
+        for (self.residuals.items) |r| n += r.items.len;
+        for (&self.static_props) |s| n += s.items.len * 2;
+        for (self.props.items) |p| n += p.items.len;
+        return n;
+    }
     pub fn rTokens(self: *const TreeSamples, pred: usize) []const u8 {
         return self.residuals.items[pred].items;
     }
@@ -491,17 +499,28 @@ pub const TreeSamples = struct {
     }
 
     /// Port of `PrepareForSamples`.
+    ///
+    /// The per-column reservations are precise (`ensureTotalCapacityPrecise`):
+    /// the caller's `extra_num_samples` estimate is the channel's expected
+    /// sampled pixel count plus 64, and the actually appended distinct rows
+    /// stay below it in practice (dedup merges duplicates well below the
+    /// estimate; the sample-gate RNG fluctuation is ±0.1% of it), so no
+    /// growth realloc runs — and the ArrayList growth slack (~10% of the
+    /// column bytes, measured on the reference photo) stays out of the
+    /// gather-phase peak RSS. If a channel ever exceeds the estimate, the
+    /// ordinary append growth policy still covers it (one realloc).
     pub fn prepareForSamples(self: *TreeSamples, extra_num_samples: usize) !void {
         const gpa = self.gpa;
         for (self.residuals.items) |*res| {
-            try res.ensureUnusedCapacity(gpa, extra_num_samples);
+            try res.ensureTotalCapacityPrecise(gpa, res.items.len + extra_num_samples);
         }
         for (0..self.num_static_props) |i| {
-            try self.static_props[i].ensureUnusedCapacity(gpa, extra_num_samples);
+            try self.static_props[i].ensureTotalCapacityPrecise(gpa, self.static_props[i].items.len + extra_num_samples);
         }
         for (self.props.items) |*p| {
-            try p.ensureUnusedCapacity(gpa, extra_num_samples);
+            try p.ensureTotalCapacityPrecise(gpa, p.items.len + extra_num_samples);
         }
+        try self.sample_counts.ensureTotalCapacityPrecise(gpa, self.sample_counts.items.len + extra_num_samples);
         const total_num_samples = extra_num_samples + self.sample_counts.items.len;
         const next_size = bits.ceilLog2Nonzero(@max(total_num_samples * 3 / 2, 1));
         try self.initTable(next_size);
@@ -1146,6 +1165,11 @@ var dump_pending: bool = true;
 var stat_hist_ns: u64 = 0;
 var stat_fill_ns: u64 = 0;
 var stat_sweep_ns: u64 = 0;
+// Sub-phase timers of the node loop (development aid for the split profile).
+var stat_maxscan_ns: u64 = 0;
+var stat_rows_ns: u64 = 0;
+var stat_fold_ns: u64 = 0;
+var stat_splitpart_ns: u64 = 0;
 
 // Fill-call tracing (active with `--timing`): time/iteration distribution
 // over the touched `count_increase` footprint, to attribute the scatter
@@ -1264,6 +1288,7 @@ fn printSplitStats() void {
         }
         for (&fill_buckets) |*fb| fb.* = .{};
     }
+    std.debug.print("[timing] split: subphases maxscan_ms={d} rows_ms={d} fold_ms={d} splitpart_ms={d}\n", .{ ms(stat_maxscan_ns), ms(stat_rows_ns), ms(stat_fold_ns), ms(stat_splitpart_ns) });
     std.debug.print("[timing] split: estimate_bits_calls={d} rest_ms={d}\n", .{ stat_estimate_calls, 0 });
     stat_nodes = 0;
     stat_sweep_steps = 0;
@@ -1275,6 +1300,10 @@ fn printSplitStats() void {
     stat_hist_ns = 0;
     stat_fill_ns = 0;
     stat_sweep_ns = 0;
+    stat_maxscan_ns = 0;
+    stat_rows_ns = 0;
+    stat_fold_ns = 0;
+    stat_splitpart_ns = 0;
     // dump_pending is NOT reset: one dump per process (an animation with
     // hundreds of frames must not write hundreds of 68 MB dumps to /tmp).
 }
@@ -1712,6 +1741,8 @@ pub fn findBestSplit(
         // vectorizes it; the histogram pass is the multiplicity-weighted
         // scatter.
         @memset(counts_root[0 .. counts_stride * num_predictors], 0);
+        var maxscan_t0: u64 = 0;
+        if (timing) maxscan_t0 = monoNs();
         var max_symbols: usize = 0;
         for (0..num_predictors) |pred| {
             const rtok = tree_samples.rTokens(pred);
@@ -1722,14 +1753,18 @@ pub fn findBestSplit(
             }
             if (m > max_symbols) max_symbols = m;
         }
+        if (timing) stat_maxscan_ns += monoNs() - maxscan_t0;
         const node_pred_index = tree_samples.predictorIndex(tree.items[pos].predictor);
         {
+            var row_t0: u64 = 0;
+            if (timing) row_t0 = monoNs();
             const rtok = tree_samples.rTokens(node_pred_index);
             const row_base = node_pred_index * counts_stride;
             for (rtok[begin..end], begin..end) |t, i| {
                 counts_root[row_base + t] += sample_counts[i];
             }
             tot_extra_buf.items[node_pred_index] = rowExtraBits(counts_root[node_pred_index * counts_stride ..], max_symbols);
+            if (timing) stat_rows_ns += monoNs() - row_t0;
         }
         const counts = counts_root;
         if (timing) stat_sample_passes += (end - begin) * num_predictors;
@@ -1865,6 +1900,8 @@ pub fn findBestSplit(
             } else {
                 // Sequential: the remaining histogram rows, then the
                 // property passes (the original single-thread form).
+                var rows_t0: u64 = 0;
+                if (timing) rows_t0 = monoNs();
                 for (0..num_predictors) |pred| {
                     if (pred == node_pred_index) continue;
                     const rtok = tree_samples.rTokens(pred);
@@ -1874,6 +1911,7 @@ pub fn findBestSplit(
                     }
                     tot_extra_bits[pred] = rowExtraBits(counts_root[pred * counts_stride ..], max_symbols);
                 }
+                if (timing) stat_rows_ns += monoNs() - rows_t0;
                 for (0..num_properties) |prop| {
                     propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop]);
                 }
@@ -1884,6 +1922,8 @@ pub fn findBestSplit(
             // order, tie-breaks and therefore the chosen splits are the
             // original interleaved loop's exactly (the a+b phases are pure
             // per-property and never read the best-split state).
+            var fold_t0: u64 = 0;
+            if (timing) fold_t0 = monoNs();
             for (0..num_properties) |prop| {
                 const s = &scratch[prop];
                 if (s.first_used >= s.last_used) continue;
@@ -1918,6 +1958,7 @@ pub fn findBestSplit(
             }
 
             // Try to avoid introducing WP.
+            if (timing) stat_fold_ns += monoNs() - fold_t0;
             if (best_split_nowp.cost() + threshold < base_bits and
                 best_split_nowp.cost() <= fast_decode_multiplier * best.cost())
             {
@@ -1936,6 +1977,8 @@ pub fn findBestSplit(
         }
 
         if (best.cost() + threshold < base_bits) {
+            var sp_t0: u64 = 0;
+            if (timing) sp_t0 = monoNs();
             const p = tree_samples.propertyFromIndex(best.prop);
             const dequant = tree_samples.unquantizeProperty(best.prop, best.val);
             // Split the node and continue with the children.
@@ -1958,6 +2001,7 @@ pub fn findBestSplit(
             }
             // lchild: [best->pos, end), values > splitval.
             try nodes.append(gpa, .{ .pos = tree.items[pos].lchild, .begin = best.pos, .end = end, .static_prop_range = new_sp_range });
+            if (timing) stat_splitpart_ns += monoNs() - sp_t0;
         }
     }
 }
