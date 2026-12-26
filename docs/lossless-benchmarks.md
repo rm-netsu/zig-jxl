@@ -446,3 +446,37 @@ read as parity within run-to-run noise. The CPU-side palette scan
 dedup does not move wall time measurably at this corpus mix (the
 single-channel palette pass is a small share of the encode), but it
 removes one full-channel read per candidate channel.
+
+## Constant-property fill skip (bit-identical)
+
+`devlog/2026-12-27-findbestsplit-constant-prop-skip.md`: the split search
+skips a property's 14 fill passes entirely when every sample of the node
+carries the same property value (the sweep has zero steps there, so the
+fills only write rows that are re-zeroed). The static channel/group
+properties become constant in every descendant of a split on them, so
+the skip removes a fifth of the whole fill volume. With the follow-up
+reservation/instrumentation round
+(`devlog/2026-12-27-precise-training-reservations-instrumentation.md`):
+
+- **Output byte-identical** on the corpus (cmp per image, all efforts
+  and modes re-verified), **205/205 tests**.
+- Fill volume −20.4% corpus-wide (−16%…−24% per image), fill phase
+  114.8 → 92.0 s sequential.
+- Encode wall (default mode, A/B of two ReleaseFast binaries):
+
+| image | before | after |
+|---|---:|---:|
+| 11a5987e3405 | 29.0 s | 26.5 s |
+| 95755fe16331 | 40.2 s | 35.1 s |
+| d985d99c84fd | 13.3 s | 12.3 s |
+| c66d1981bb39 | 0.9 s | 0.8 s |
+| c73843eea746 | 2.2 s | 2.2 s |
+| 573278cb8be8 | 32.5 s | 28.7 s |
+| 845a3c4387b3 | 25.3 s | 22.6 s |
+| **total** | **143.4 s** | **127.2 s (−11.3%)** |
+
+- **Peak RSS** flat (±0.5 MB) — the gather-phase peak is the inherent
+  live set: planes 67 + training columns 132 + dedup table 64 MiB on
+  95755fe16331 (the round's instrumentation established this
+  composition; the requested column capacity itself shrank 146 → 132 MiB
+  via the precise reservations).
