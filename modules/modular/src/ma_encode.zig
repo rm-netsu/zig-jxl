@@ -1049,7 +1049,7 @@ fn splitTreeSamplesNonStatic(tree_samples: *TreeSamples, begin: usize, pos: usiz
 /// only (a ~0.2% fraction of the fill volume). Integer sums are exact,
 /// so the sweep sees bit-identical values.
 ///
-/// Split-phase profile note (VSTaraLickSkchHD, e7, ReleaseFast, 3.2 GHz):
+/// Split-phase profile note (d985d99c, e7, ReleaseFast, 3.2 GHz):
 /// the scatter destination is L1-resident for every fill call of the
 /// corpus (used rows × max_symbols ≤ 16 KB), and the loop runs at
 /// ~11.5 cycles per sample with both scatters (measured). That floor was
