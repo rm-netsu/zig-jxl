@@ -1227,7 +1227,7 @@ noinline fn collectExtraBitsIncreaseNonStatic(
 /// case — tokens are u8, so `max_symbols <= 256`, and property-value
 /// ranges are quantized), `u32` otherwise; both index the same cell
 /// `p * max_symbols + t`.
-const kFillChunk: usize = 1 << 19;
+const kFillChunk: usize = 1 << 18;
 
 noinline fn fillKeyedChunkPipelined(
     comptime KeyT: type,
