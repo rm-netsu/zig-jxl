@@ -285,7 +285,13 @@ fn tierParams(effort: u32) TierParams {
         .squirrel => .{
             .nb_rcts = 7,
             .n_props = 7,
-            .max_property_values = 96,
+            // Deliberate deviation from libjxl's kSquirrel (96): the
+            // tortoise/glacier property-value budget measures 0.24-0.33%
+            // smaller output on the benchmark corpus for +2-5% encode
+            // CPU (the split search evaluates more thresholds per
+            // property; the fill volume itself is unchanged) —
+            // docs/lossless-benchmarks.md, the effort-7 tier round.
+            .max_property_values = 256,
             .node_threshold = 117,
             .real_palette_cost = true,
             .palette_reverts = false,
@@ -296,7 +302,11 @@ fn tierParams(effort: u32) TierParams {
             .drop_group_prop_few_streams = true,
             .histo = .{
                 .clustering = .kFast,
-                .uint_method = .kFast,
+                // Deliberate deviation from libjxl's kSquirrel (kFast):
+                // the kBest per-histogram hybrid-uint config search is
+                // near-free (the choose-uint stage is <1% of the encode)
+                // and measures 0.1-0.2% smaller output across the corpus.
+                .uint_method = .kBest,
                 .lz77_method = .kRLE,
                 .ans_histogram_strategy = .kApproximate,
             },
