@@ -7,6 +7,92 @@
 const std = @import("std");
 const jxl = @import("jxl");
 
+// ---------------------------------------------------------------------------
+// --profile: sampling CPU profiler (SIGPROF / ITIMER_PROF, 1 kHz)
+//
+// Development aid in the --timing family: collects the instruction pointers
+// of the encode process and dumps the raw address histogram to a file, to
+// be symbolized offline (sort | uniq -c | addr2line). The Linux x86_64
+// sigframe's ucontext layout is stable ABI; gregs[REG_RIP=16] sits at byte
+// offset 40 + 16*8 = 168 of the context pointer.
+// ---------------------------------------------------------------------------
+var prof_samples: []u64 = &.{};
+var prof_next: usize = 0;
+
+fn profHandler(
+    sig: std.posix.SIG,
+    info: *const std.os.linux.siginfo_t,
+    ctx: ?*anyopaque,
+) callconv(.c) void {
+    _ = sig;
+    _ = info;
+    const words: [*]align(1) const u64 = @ptrCast(ctx.?);
+    const rip = words[21];
+    if (prof_next < prof_samples.len) {
+        prof_samples[prof_next] = rip;
+        prof_next += 1;
+    }
+}
+
+/// The kernel's `struct itimerval` (interval first, value second), passed
+/// to the raw setitimer(2) — std.posix does not model it in 0.16.
+const ITimerVal = extern struct {
+    interval_sec: isize = 0,
+    interval_usec: isize = 0,
+    value_sec: isize = 0,
+    value_usec: isize = 0,
+};
+
+fn setItimer(which: i32, itv: ITimerVal) void {
+    _ = std.os.linux.syscall3(
+        .setitimer,
+        @intCast(which),
+        @intFromPtr(&itv),
+        0,
+    );
+}
+
+const Profiler = struct {
+    enabled: bool = false,
+
+    fn start(self: *Profiler, allocator: std.mem.Allocator) !void {
+        if (self.enabled) return;
+        prof_samples = try allocator.alloc(u64, 1 << 20);
+        var act = std.posix.Sigaction{
+            .handler = .{ .sigaction = profHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART,
+        };
+        std.posix.sigaction(std.posix.SIG.PROF, &act, null);
+        setItimer(2, .{ .interval_sec = 0, .interval_usec = 1000, .value_sec = 0, .value_usec = 1000 }); // ITIMER_PROF = 2
+        self.enabled = true;
+    }
+
+    /// Stops the timer and writes "count address" lines, most frequent
+    /// first, to stderr for post-hoc symbolization.
+    fn stop(self: *Profiler, allocator: std.mem.Allocator, stderr: *std.Io.Writer) !void {
+        if (!self.enabled) return;
+        self.enabled = false;
+        setItimer(2, .{});
+        const n = prof_next;
+        if (n == 0) return;
+        const slice = prof_samples[0..n];
+        std.mem.sort(u64, slice, {}, std.sort.asc(u64));
+        try stderr.print("[profile] {d} samples\n", .{n});
+        var i: usize = 0;
+        while (i < n) {
+            var j = i + 1;
+            while (j < n and slice[j] == slice[i]) j += 1;
+            if (j - i >= n / 500) {
+                try stderr.print("[profile] {d:6} {x}\n", .{ j - i, slice[i] });
+            }
+            i = j;
+        }
+        allocator.free(prof_samples);
+        prof_samples = &.{};
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     // Counting-allocator wrapper: powers the `--timing` live-set reports
     // (see codec/memtrace.zig); the counter itself is always mounted so
@@ -261,6 +347,8 @@ fn encodeCommand(
     args: []const []const u8,
     stderr: *std.Io.Writer,
 ) !void {
+    var profiler = Profiler{};
+    defer profiler.stop(allocator, stderr) catch {};
     var group_size_shift: u32 = 1;
     var responsive = false;
     var progressive = false;
@@ -280,6 +368,7 @@ fn encodeCommand(
     var epf_iters: u32 = 0;
     var photon_noise_iso: f32 = 0;
     var progressive_dc = false;
+    var profile = false;
     var progressive_ac: jxl.vardct.lossy.ProgressiveAc = .off;
     var positional: [2][]const u8 = undefined;
     var num_positional: usize = 0;
@@ -304,6 +393,8 @@ fn encodeCommand(
         } else if (std.mem.eql(u8, arg, "--timing")) {
             jxl.codec.encoder.timing = true;
             jxl.codec.memtrace.enabled = true;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            profile = true;
         } else if (std.mem.eql(u8, arg, "--effort") or
             std.mem.eql(u8, arg, "-e"))
         {
@@ -480,6 +571,7 @@ fn encodeCommand(
     // PNG streams scanline by scanline (the source file never sits whole
     // in memory); PNM/PFM buffer the file but release it as soon as the
     // pixels are decoded, so the encoder runs without the input copy.
+    if (profile) try profiler.start(allocator);
     var in_file = try std.Io.Dir.cwd().openFile(io, positional[0], .{});
     defer in_file.close(io);
     var in_file_buf: [64 * 1024]u8 = undefined;
