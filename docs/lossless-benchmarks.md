@@ -201,6 +201,56 @@ Two "obvious" wins were measured and rejected as regressions (a fused
 all-predictor histogram fill and a single-valued-property skip) — the
 code comments at the call sites explain why.
 
+## Encode performance: the rows-derivation round
+
+A new `--profile` sampling CPU profiler (1 kHz ITIMER_PROF, offline
+addr2line symbolization — see
+`devlog/2026-12-27-profile-flag.md`) gave the first whole-process
+function histogram of the default encode. On `#6(95755fe1)`:
+fill 75.3% of samples, **rows 9.3%**, propFillSweep 3.6%, gather ~6%,
+entropy ~4% — the fill's inner loop was re-verified at its
+architectural floor (4x-unrolled, port- and dependency-bound), so the
+rows phase was the attack surface.
+
+The per-predictor histogram rows that every property's sweep seeds
+from are no longer scattered over the node's sample range: each lane's
+first running property donates them — summing a fill table over its
+used-value rows regroups the same integer summands the scatter pass
+adds, so the derived rows (and their `rowExtraBits`) are bit-identical,
+at `used_rows × max_symbols` adds instead of a `range`-long pass. With
+every lane owning its rows, the rows-before-any-sweep barrier between
+lanes disappears as well. A wide-donor scatter fallback covers nodes
+where the sum would cost more than the pass. Details and the rejected
+alternatives (a per-node duplicate-property skip that measured
+CPU-neutral, the small-node sequential share of 0.6-1.4%, entropy
+parallelization deferred):
+`devlog/2026-12-27-row-derivation-no-barrier.md`.
+
+The same round frees the tree-training sample lists (the 10%
+pixel/diff sub-samples and the per-group/channel counts) right after
+the quantization thresholds are built instead of at the end of
+`trainTree` — they were dead through the gather phase, which is the
+process peak on training-heavy images:
+`devlog/2026-12-27-training-buffer-frees.md`.
+
+A/B on the 7-image corpus (interleaved medians, CPU = user+sys; every
+output byte-identical, 205/205 tests):
+
+| image | wall | CPU | peak RSS |
+|---|---:|---:|---:|
+| 11a5987e… | −4.4% | −5.2% | — |
+| 95755fe1… | −7.4% | −7.8% | −6.9 MiB |
+| d985d99c… | −5.0% | −5.7% | — |
+| c66d1981… | −9.6% | −4.2% | — |
+| c73843ee… | −5.4% | −5.3% | — |
+| 573278cb… | −5.9% | −6.8% | — |
+| 845a3c43… | −5.0% | −5.8% | — |
+| **total** | **−5.8%** | **−6.4%** | |
+
+Post-round profile: the rows function is gone from the sample
+histogram; the fill now accounts for 82.6% of the remaining CPU — the
+known floor plus the ratio-carrying 14-predictor policy.
+
 ## Encode performance: the sampling round
 
 The `--timing` instrumentation showed ~92% of the default-effort encode

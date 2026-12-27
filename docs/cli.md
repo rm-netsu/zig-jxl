@@ -22,6 +22,12 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                                        # the writeFrame sub-stages are
                                        # timed too; ends with one
                                        # peak-rss line)
+                  [--profile]          # sampling CPU profiler (1 kHz
+                                       # ITIMER_PROF): prints a
+                                       # "count address" histogram of
+                                       # the encode to stderr for
+                                       # offline addr2line
+                                       # symbolization
                   [-d/--distance D]    # lossy VarDCT (RGB input, D > 0);
                                        # patches default on at effort >= 7
                   [--epf 0..3]         # lossy loop filter (cjxl --epf;
