@@ -12,6 +12,8 @@
 //!   nlee.zig         - noise layering / epf helpers
 //!   hybrid_uint.zig  - HybridUintConfig (moved down from the entropy stack:
 //!                      pure math the field coders also need)
+//!   sys.zig          - cross-platform system queries for the --timing
+//!                      instrumentation (monotonic clock, RSS probes, log)
 
 const std = @import("std");
 
@@ -24,6 +26,7 @@ pub const fields = @import("fields.zig");
 pub const float_convert = @import("float_convert.zig");
 pub const hybrid_uint = @import("hybrid_uint.zig");
 pub const nlee = @import("nlee.zig");
+pub const sys = @import("sys.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -36,4 +39,5 @@ test {
     _ = @import("float_convert.zig");
     _ = @import("hybrid_uint.zig");
     _ = @import("nlee.zig");
+    _ = @import("sys.zig");
 }

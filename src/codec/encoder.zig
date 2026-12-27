@@ -9,6 +9,7 @@
 const std = @import("std");
 const bit_io = @import("bits").bit_io;
 const bits = @import("bits").bits;
+const sys = @import("bits").sys;
 
 const ans_common = @import("entropy").ans_common;
 const enc_ans = @import("entropy").enc_ans;
@@ -1932,9 +1933,7 @@ pub const PatchPhase = struct {
 pub var timing: bool = false;
 
 fn monotonicNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return sys.monotonicNs();
 }
 
 fn stageStart() ?u64 {
@@ -1948,40 +1947,17 @@ fn stageEnd(name: []const u8, t0: ?u64) void {
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
 }
 
-/// Reads the process high-water-mark RSS (VmHWM) in bytes; with `report`
-/// it prints only when the HWM grew, tagging the stage that raised the
-/// peak — the --timing peak-RAM profile.
+/// Prints only when the process high-water-mark RSS (bits.sys: VmHWM on
+/// Linux, the working-set peak on Windows) grew, tagging the stage that
+/// raised the peak — the --timing peak-RAM profile.
 fn peakRssReport(stage: []const u8) void {
     if (!timing) return;
-    var buf: [2048]u8 = undefined;
-    const text = procSelfStatus(&buf) orelse return;
-    const needle = "VmHWM:";
-    const idx = std.mem.indexOf(u8, text, needle) orelse return;
-    var it = std.mem.tokenizeAny(u8, text[idx + needle.len ..], " \t\r\n");
-    const kib = std.fmt.parseInt(usize, it.next() orelse return, 10) catch return;
-    const hwm: usize = kib * 1024;
+    const hwm = sys.peakRssBytes();
+    if (hwm == 0) return;
     if (hwm > rss_hwm) {
         rss_hwm = hwm;
         std.debug.print("[timing] peak rss at {s}: {d} MiB\n", .{ stage, hwm / (1024 * 1024) });
     }
-}
-
-/// Reads /proc/self/status into `buf` (the peak-RSS reader's helper; raw
-/// posix I/O — the 0.16 std.Io API needs a threaded `Io` context, and the
-/// timing-only reader should stay context-free). The fd is opened once
-/// and kept for the process lifetime (re-seek to 0 per read): 0.16 has no
-/// plain `posix.close`, and one leaked-forever fd for a timing run beats
-/// one per stage.
-var proc_status_fd: std.posix.fd_t = -1;
-
-fn procSelfStatus(buf: []u8) ?[]const u8 {
-    if (proc_status_fd < 0) {
-        proc_status_fd = std.posix.openat(std.posix.AT.FDCWD, "/proc/self/status", .{ .ACCMODE = .RDONLY }, 0) catch return null;
-    }
-    const fd = proc_status_fd;
-    _ = std.os.linux.lseek(fd, 0, 0); // SEEK_SET back to the top of the file
-    const n = std.posix.read(fd, buf) catch return null;
-    return buf[0..n];
 }
 
 var rss_hwm: usize = 0;
@@ -1992,15 +1968,12 @@ fn stageEndRss(name: []const u8, t0: ?u64) void {
     memtrace.report(name);
 }
 
-/// Peak resident set of this process in KiB (getrusage ru_maxrss), or 0
-/// when the syscall fails. Reported under `--timing` so the resource
-/// profile needs no external /usr/bin/time harness.
+/// Peak resident set of this process in KiB, or 0 when unavailable
+/// (bits.sys: VmHWM on Linux, the working-set peak on Windows). Reported
+/// under `--timing` so the resource profile needs no external
+/// /usr/bin/time harness.
 pub fn peakRssKib() usize {
-    var ru: std.os.linux.rusage = undefined;
-    // who = 0: RUSAGE_SELF (whole process) on Linux.
-    const rc = std.os.linux.getrusage(0, &ru);
-    if (rc != 0) return 0;
-    return if (ru.maxrss > 0) @intCast(ru.maxrss) else 0;
+    return sys.peakRssBytes() / 1024;
 }
 
 /// Builds metadata, frame header, channels, transforms, streams and tokens

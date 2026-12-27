@@ -3,9 +3,11 @@
 //! `estimateBits` implementation with the same `FastLog2f` approximation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("common.zig");
 const options = @import("options.zig");
 const bits = @import("bits").bits;
+const sys = @import("bits").sys;
 const image_mod = @import("image.zig");
 const hybrid_uint = @import("hybrid_uint.zig");
 const ma = @import("ma.zig");
@@ -1211,10 +1213,11 @@ fn dumpFillCall(
     rtoks: []const []const u8,
     counts_col: []const u16,
 ) void {
+    if (builtin.os.tag != .linux) return; // the dump is a Linux-only dev aid
     if (!dump_pending or n < 1_000_000) return;
     dump_pending = false;
     // Raw syscalls: no Io handle is threaded down to this depth, and this
-    // is a development aid only (mirrors the clock_gettime pattern above).
+    // is a development aid only (mirrors the bits.sys probe pattern).
     const fd = std.os.linux.open("/tmp/fill_dump.bin", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     if (fd < 0) return;
     defer _ = std.os.linux.close(@intCast(fd));
@@ -1266,9 +1269,7 @@ fn recordFillCall(
 }
 
 fn monoNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return sys.monotonicNs();
 }
 
 fn printSplitStats() void {

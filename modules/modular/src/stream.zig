@@ -7,6 +7,7 @@ const std = @import("std");
 const bit_io = @import("bits").bit_io;
 const fields = @import("bits").fields;
 const bits = @import("bits").bits;
+const sys = @import("bits").sys;
 
 const ans_common = @import("entropy").ans_common;
 const enc_ans = @import("entropy").enc_ans;
@@ -714,9 +715,7 @@ pub fn encodeStreamTokens(
 pub var timing: bool = false;
 
 fn timingNowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return sys.monotonicNs();
 }
 
 fn timingStageStart() ?u64 {
@@ -730,21 +729,11 @@ fn timingStageEnd(name: []const u8, t0: ?u64) void {
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
 }
 
-/// Temporary measurement aid: current RSS (MiB) from /proc/self/statm
-/// (raw syscall; no Io handle is threaded down to this depth).
+/// Temporary measurement aid: current RSS (MiB) via bits.sys (statm on
+/// Linux, the working-set size on Windows; raw syscalls — no Io handle is
+/// threaded down to this depth).
 fn timingCurrentRssMiB() usize {
-    var buf: [128]u8 = undefined;
-    const fd = std.os.linux.open("/proc/self/statm", .{ .ACCMODE = .RDONLY }, 0);
-    if (fd < 0) return 0;
-    defer _ = std.os.linux.close(@intCast(fd));
-    const n = std.os.linux.read(@intCast(fd), &buf, buf.len);
-    if (n <= 0) return 0;
-    // statm: size resident shared ... — resident is field 2, pages.
-    var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
-    _ = it.next();
-    const resident = it.next() orelse return 0;
-    const pages = std.fmt.parseInt(usize, resident, 10) catch return 0;
-    return pages * 4 / 1024;
+    return sys.rssBytes() / (1024 * 1024);
 }
 
 fn timingRssPoint(name: []const u8) void {

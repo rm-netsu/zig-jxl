@@ -7,6 +7,7 @@ const ans_common = @import("ans_common.zig");
 const bits = @import("bits").bits;
 const bit_io = @import("bits").bit_io;
 const fields = @import("bits").fields;
+const sys = @import("bits").sys;
 const enc_cluster = @import("enc_cluster.zig");
 const fast_math = @import("bits").fast_math;
 
@@ -1418,9 +1419,7 @@ pub fn encodeHistograms(allocator: std.mem.Allocator, codes: *const EntropyEncod
 pub var timing: bool = false;
 
 fn timingNowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return sys.monotonicNs();
 }
 
 fn timingStageStart() ?u64 {
@@ -1436,9 +1435,9 @@ fn timingStageEnd(name: []const u8, t0: ?u64) void {
 
 fn rssProbe(name: []const u8) void {
     if (!timing) return;
-    var ru: std.os.linux.rusage = undefined;
-    if (std.os.linux.getrusage(0, &ru) == 0 and ru.maxrss > 0) {
-        std.debug.print("[rss-probe] {s}: {d} KiB\n", .{ name, @as(usize, @intCast(ru.maxrss)) });
+    const kib = sys.peakRssBytes() / 1024;
+    if (kib > 0) {
+        std.debug.print("[rss-probe] {s}: {d} KiB\n", .{ name, kib });
     }
 }
 
