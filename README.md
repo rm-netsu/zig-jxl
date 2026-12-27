@@ -126,7 +126,11 @@ efforts 9-10), which made the default lossless encode **1.65x faster**
 on top of the earlier bit-exact 1.8x round, with **9-14% lower peak
 RAM** on the training-heavy images and 30-40% less CPU; the full cost
 is ~+1.2% file size, and `--nb-repeats 1` restores full-pixel training
-(bit-identical to the previous behavior) for maximum ratio.
+(bit-identical to the previous behavior) for maximum ratio. A further
+bit-identical resource round (keyed chunk-pipelined split-search fill,
+in-place RLE, u24 dedup entries) took another **−17% encode CPU** and
+−6% peak RAM on the largest-table images — see the keyed-fill round in
+[docs/lossless-benchmarks.md](docs/lossless-benchmarks.md).
 
 ## What works (summary)
 
