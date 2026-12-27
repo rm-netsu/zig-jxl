@@ -1352,6 +1352,31 @@ fn freePropScratch(gpa: Allocator, s: *PropScratch) void {
     s.* = .{};
 }
 
+/// Row-source state of one lane's property passes. The per-predictor
+/// histogram rows that every property's sweep seeds from can either be
+/// scattered over the node's range (the original rows phase, 14 passes
+/// over [begin, end)) or DERIVED from any single property's fill tables:
+/// summing `count_increase` over the property's used-value rows regroups
+/// the same per-sample integer additions, so the derived row is exactly
+/// the scattered row. The first property of the lane that actually runs
+/// its fills becomes the donor and derives the rows as a byproduct of
+/// its own per-predictor fill passes (the sum costs `used_rows ×
+/// max_symbols` adds instead of a `range`-long scatter pass); when the
+/// donor's table is too wide for the node's range the lane falls back to
+/// the scatter. Either way the rows land in the lane's private buffers,
+/// so no lane ever reads another lane's rows and the old barrier between
+/// the rows phase and the sweep phase disappears.
+const RowPlan = enum {
+    /// No property has run its fills yet; the next one that does supplies
+    /// the rows (derived or scattered).
+    pending,
+    /// This property derives the rows inside its per-predictor loop.
+    deriving,
+    /// The rows are complete in the lane's buffers (scattered fallback
+    /// or an earlier donor already finished).
+    ready,
+};
+
 /// One property's heavy pass of FindBestSplit (the phase the split search
 /// spends ~2/3 of the whole encode in): the used-value histogram, and for
 /// every predictor the count-increase fill plus the incremental sweep
@@ -1359,12 +1384,15 @@ fn freePropScratch(gpa: Allocator, s: *PropScratch) void {
 /// Pure given the node's read-only columns and the per-property scratch —
 /// no allocation, no shared mutable state — which is what makes the
 /// property lanes of a node safely (and bit-exactly) parallelizable.
+/// `row_plan` is null on the sequential path (the rows exist already);
+/// a lane passes its plan so its first running property can derive or
+/// scatter the lane's rows (see RowPlan).
 fn propFillSweep(
     tree_samples: *const TreeSamples,
     rtoks: []const []const u8,
-    counts: []const i32,
+    counts: []i32,
     counts_stride: usize,
-    tot_extra_bits: []const usize,
+    tot_extra_bits: []usize,
     sample_counts: []const u16,
     begin: usize,
     end: usize,
@@ -1374,6 +1402,7 @@ fn propFillSweep(
     change_pred_penalty: f32,
     prop: usize,
     s: *PropScratch,
+    row_plan: ?*RowPlan,
 ) void {
     const prop_size = tree_samples.numPropertyValues(prop);
 
@@ -1427,6 +1456,39 @@ fn propFillSweep(
     s.first_used = first_used;
     s.last_used = last_used;
 
+    // Lane row source: this property's fills will run, so it supplies the
+    // lane's per-predictor rows. Derived when the donor's used-value
+    // window is narrow relative to the range (the sum over
+    // `used_rows × max_symbols` cells costs a fraction of one scatter
+    // pass over `end - begin` samples), scattered otherwise. Integer
+    // equality of both forms: the scatter adds each sample's count into
+    // row[t] in sample order, the derivation adds the same counts
+    // regrouped by property value — the same summands, so the totals are
+    // exact and every consumer downstream is bit-identical.
+    var deriving = false;
+    if (row_plan) |rp| {
+        if (rp.* == .pending) {
+            const used_rows = last_used - first_used + 1;
+            if (used_rows * max_symbols < (end - begin) * 5) {
+                rp.* = .deriving;
+                deriving = true;
+            } else {
+                // Scatter fallback: the original rows phase over this
+                // lane's private buffer (14 passes over the range).
+                @memset(counts[0 .. num_predictors * counts_stride], 0);
+                for (0..num_predictors) |p2| {
+                    const rtok = rtoks[p2];
+                    const row_base = p2 * counts_stride;
+                    for (rtok[begin..end], begin..end) |t, i| {
+                        counts[row_base + t] += sample_counts[i];
+                    }
+                    tot_extra_bits[p2] = rowExtraBits(counts[row_base..], max_symbols);
+                }
+                rp.* = .ready;
+            }
+        }
+    }
+
     // For all predictors — the cost of each side of the split.
     // (A fused all-predictors fill was tried here and measured
     // slower: the 14 per-value scatter regions no longer fit
@@ -1454,6 +1516,32 @@ fn propFillSweep(
                     dumpFillCall(1, begin, end, max_symbols, prop_size, end - begin, num_predictors, &.{}, tree_samples.props.items[pdi].items, rtoks[0..num_predictors], sample_counts);
                 }
             }
+        }
+        if (deriving) {
+            // Derive this predictor's histogram row from the fill table
+            // before the sweep consumes it: row[t] = sum over used property
+            // values of count_increase[p][t] — the same integer summands
+            // the scatter pass would add, regrouped by property value.
+            // Rows outside [first_used, last_used] are zero (the fill only
+            // writes used rows) and holes inside are zero too, so summing
+            // the whole window is exact. The LAST_USED row is special: the
+            // sweep loop runs i < last_used, so nothing consumes it inside
+            // the pred loop — the next predictor's fill would add onto its
+            // leftover (the all-zero re-entry discipline is restored only
+            // by the single cleanup after the loop). The derivation
+            // captures it here and zeroes it immediately, so every pred's
+            // fill adds onto a zero row and the captured sum is exact.
+            const out_row = counts[pred * counts_stride ..][0..max_symbols];
+            for (0..max_symbols) |t| out_row[t] = 0;
+            var pv = first_used;
+            while (pv <= last_used) : (pv += 1) {
+                const trow = s.count_increase[pv * max_symbols ..][0..max_symbols];
+                for (0..max_symbols) |t| out_row[t] += trow[t];
+            }
+            for (0..max_symbols) |t| {
+                s.count_increase[last_used * max_symbols + t] = 0;
+            }
+            tot_extra_bits[pred] = rowExtraBits(out_row, max_symbols);
         }
         @memcpy(s.counts_above[0..max_symbols], counts[pred * counts_stride ..][0..max_symbols]);
         @memset(s.counts_below[0..max_symbols], 0);
@@ -1527,18 +1615,21 @@ fn propFillSweep(
     }
 }
 
-/// One parallel lane of a node's property passes: a contiguous property
-/// range computed by a worker thread. All inputs are read-only for the
-/// duration of the thread; the outputs land in that lane's per-property
-/// scratch (disjoint from every other lane's).
+/// One parallel lane of a node's property passes: a strided property set
+/// computed by a worker thread. All inputs are read-only for the duration
+/// of the thread; every mutable output (per-property scratch, per-lane
+/// histogram rows and extra-bit totals) is private to the lane, so lanes
+/// share no mutable state at all and need no rendezvous — the row source
+/// (see RowPlan) is derived or scattered into the lane's own buffers by
+/// its first running property.
 const SplitLaneJob = struct {
     tree_samples: *const TreeSamples,
     rtoks: []const []const u8,
-    counts: []const i32,
+    /// This lane's private per-predictor histogram rows, `counts_stride`
+    /// wide, filled from the RowPlan of the lane's first running property.
+    counts: []i32,
     counts_stride: usize,
-    /// Extra-bit totals per predictor: written by the owning lane in the
-    /// rows phase (rowExtraBits over its finished row), read by every
-    /// lane's sweep after the barrier.
+    /// Extra-bit totals per predictor over this lane's rows.
     tot_extra_bits: []usize,
     sample_counts: []const u16,
     begin: usize,
@@ -1552,60 +1643,28 @@ const SplitLaneJob = struct {
     /// round-robin assignment balances the cheap static-property passes
     /// (small scatter tables) against the heavy non-static ones across
     /// lanes, unlike the previous contiguous ranges which put both
-    /// statics on one lane.
+    /// statics on one lane. With the round-robin, lane 0's first
+    /// property is the channel property and lane 1's the group property
+    /// — the narrowest tables — so the row-donating property of each lane
+    /// is a static one whose fill table sums in a few rows.
     prop_lo: usize,
     prop_hi: usize,
     prop_stride: usize = 1,
-    /// Counts-rows phase: the per-predictor histogram rows this lane
-    /// computes before the barrier (`pred_lo + k * pred_stride`, skipping
-    /// `pred_skip`, which the dispatching thread computed in the
-    /// preamble for the base-bits gate). All rows must exist before any
-    /// lane's sweep starts (the sweep seeds counts_above from every
-    /// predictor's row), so the lanes rendezvous on `barrier` between the
-    /// two phases; `barrier_target` is the participant count (it starts
-    /// optimistic at n_lanes and is lowered by the dispatcher if a thread
-    /// could not spawn — the barrier is monotone, so lowering it only
-    /// ever releases waiters earlier, and the dispatcher always
-    /// completes the missing lanes' work on its own thread before its
-    /// sweeps read any row).
-    pred_lo: usize = 0,
-    pred_hi: usize = 0,
-    pred_stride: usize = 1,
-    pred_skip: usize = std.math.maxInt(usize),
-    counts_root: []i32 = &.{},
-    barrier: *std.atomic.Value(u32) = undefined,
-    barrier_target: *const std.atomic.Value(u32) = undefined,
 };
 
-fn laneRows(job: *SplitLaneJob) void {
-    var pred = job.pred_lo;
-    while (pred < job.pred_hi) : (pred += job.pred_stride) {
-        if (pred == job.pred_skip) continue;
-        const rtok = job.rtoks[pred];
-        const row_base = pred * job.counts_stride;
-        for (rtok[job.begin..job.end], job.begin..job.end) |t, i| {
-            job.counts_root[row_base + t] += job.sample_counts[i];
-        }
-        job.tot_extra_bits[pred] = rowExtraBits(job.counts_root[pred * job.counts_stride ..], job.max_symbols);
-    }
-}
-
 fn laneSweeps(job: *SplitLaneJob) void {
+    var plan: RowPlan = .pending;
     var prop = job.prop_lo;
     while (prop < job.prop_hi) : (prop += job.prop_stride) {
-        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.counts_stride, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop]);
+        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.counts_stride, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop], &plan);
     }
 }
 
-/// One lane: compute this lane's share of the per-node histogram rows,
-/// rendezvous at the barrier (every lane's sweep reads every row), then
-/// run this lane's property fill+sweep passes.
+/// One lane: run this lane's property fill+sweep passes. Constant
+/// properties exit early inside propFillSweep and leave the RowPlan
+/// pending, so the lane's first NON-constant property becomes the row
+/// donor (or scatters the fallback rows) for the properties after it.
 fn splitLaneWorker(job: *SplitLaneJob) void {
-    laneRows(job);
-    _ = job.barrier.fetchAdd(1, .release);
-    while (job.barrier.load(.acquire) < job.barrier_target.load(.acquire)) {
-        std.atomic.spinLoopHint();
-    }
     laneSweeps(job);
 }
 
@@ -1682,18 +1741,20 @@ pub fn findBestSplit(
     var tot_extra_buf: std.ArrayList(usize) = .empty;
     defer tot_extra_buf.deinit(gpa);
     try tot_extra_buf.resize(gpa, num_predictors);
-    const tot_extra_bits = tot_extra_buf.items;
+    var tot_extra_bits = tot_extra_buf.items;
     // The per-sample multiplicity / property columns, hoisted out of the
     // per-node passes (single indirection instead of double).
     const sample_counts = tree_samples.sample_counts.items;
 
     // Property lanes: the per-property fill+sweep of one node are pure
     // functions of the node's read-only columns, so big nodes distribute
-    // the properties over `n_lanes` contiguous ranges — one runs in this
+    // the properties over `n_lanes` strided sets — one runs in this
     // thread, the others in spawned threads joined before the sequential
-    // fold. Every lane writes only its own per-property scratch, so the
-    // computed costs — and therefore the tree, and the whole bitstream —
-    // are exactly the sequential form's; only wall time differs.
+    // fold. Every lane writes only its own per-property scratch AND its
+    // own per-predictor row buffers (each lane's rows are derived or
+    // scattered by the lane itself — see RowPlan), so the computed costs
+    // — and therefore the tree, and the whole bitstream — are exactly
+    // the sequential form's; only wall time differs.
     // `--timing` keeps the sequential form so the per-phase profile and
     // the fill trace stay single-threaded and additive.
     const kSplitLaneMinRange: usize = 512;
@@ -1701,6 +1762,24 @@ pub fn findBestSplit(
     const cpu_hint: usize = std.Thread.getCpuCount() catch 1;
     const n_lanes: usize = @min(@min(num_properties, @max(1, cpu_hint)), kMaxSplitLanes);
     const lanes_possible = !timing and num_properties >= 2 and n_lanes >= 2;
+
+    // Per-lane private row buffers (the row source of a lane's sweeps —
+    // see RowPlan; the derivation/scatter writes [0, max_symbols) of each
+    // row, and readers are bounded by the same max_symbols, so the reused
+    // buffers need no per-node zeroing on the derive path). Sized once at
+    // the root's bounds like every other scratch of the construction.
+    var lane_counts: [kMaxSplitLanes][]i32 = .{&.{}} ** kMaxSplitLanes;
+    var lane_tot_extra: [kMaxSplitLanes][]usize = .{&.{}} ** kMaxSplitLanes;
+    if (lanes_possible) {
+        for (0..n_lanes) |lane| {
+            lane_counts[lane] = try gpa.alloc(i32, counts_stride * num_predictors);
+            lane_tot_extra[lane] = try gpa.alloc(usize, num_predictors);
+        }
+    }
+    defer {
+        for (lane_counts) |buf| if (buf.len > 0) gpa.free(buf);
+        for (lane_tot_extra) |buf| if (buf.len > 0) gpa.free(buf);
+    }
 
     while (nodes.items.len > 0) {
         if (timing) stat_nodes += 1;
@@ -1767,7 +1846,7 @@ pub fn findBestSplit(
             tot_extra_buf.items[node_pred_index] = rowExtraBits(counts_root[node_pred_index * counts_stride ..], max_symbols);
             if (timing) stat_rows_ns += monoNs() - row_t0;
         }
-        const counts = counts_root;
+        const counts: []i32 = counts_root;
         if (timing) stat_sample_passes += (end - begin) * num_predictors;
         // Per-predictor token columns, hoisted once per node.
         var rtoks: [options.kNumModularEncoderPredictors][]const u8 = undefined;
@@ -1824,35 +1903,33 @@ pub fn findBestSplit(
             // Phase (a+b): per-property histogram + fill + sweep, into the
             // per-property scratch. Big nodes run the properties on lanes
             // (bit-exact — see the PropScratch/propFillSweep notes); small
-            // or profiled nodes run them inline. A lane computes its share
-            // of the per-predictor histogram rows FIRST (the node's
-            // remaining rows — the node predictor's own row was already
-            // computed in the preamble for the base-bits gate), then
-            // rendezvous at the barrier (every sweep reads every row), then
-            // runs its property passes — so both the histogram phase and
-            // the fill/sweep phase are parallel, and the sequential
-            // per-node preamble is down to the max-scan plus one row.
+            // or profiled nodes run them inline. A lane is fully
+            // independent: its first running property supplies the lane's
+            // per-predictor rows — derived by summing that property's fill
+            // tables when the used-value window is narrow (the static
+            // channel/group donors usually sum in a few rows), or scattered
+            // over the range otherwise (see RowPlan) — so there is no
+            // rows-before-any-sweep barrier any more; the sequential
+            // per-node preamble stays the max-scan plus the gate's one row.
             if (lanes_possible and end - begin >= kSplitLaneMinRange) {
                 var jobs: [kMaxSplitLanes]SplitLaneJob = undefined;
                 var threads: [kMaxSplitLanes]std.Thread = undefined;
                 var spawned: usize = 0;
                 var failed: [kMaxSplitLanes]usize = undefined;
                 var n_failed: usize = 0;
-                var barrier = std.atomic.Value(u32).init(0);
-                var barrier_target = std.atomic.Value(u32).init(@intCast(n_lanes));
                 {
-                    // Round-robin for both dimensions: lane k takes
-                    // properties k, k+n_lanes, ... and histogram rows k,
-                    // k+n_lanes, ... — the cheap static passes spread
-                    // across lanes and the row shares stay balanced.
+                    // Round-robin: lane k takes properties k, k+n_lanes, ...
+                    // — the cheap static passes spread across lanes, and
+                    // each lane's FIRST property is a static one (channel /
+                    // group), the narrowest fill table to derive rows from.
                     var lane: usize = 0;
                     while (lane < n_lanes) : (lane += 1) {
                         jobs[lane] = .{
                             .tree_samples = tree_samples,
                             .rtoks = &rtoks,
-                            .counts = counts,
+                            .counts = lane_counts[lane],
                             .counts_stride = counts_stride,
-                            .tot_extra_bits = tot_extra_bits,
+                            .tot_extra_bits = lane_tot_extra[lane],
                             .sample_counts = sample_counts,
                             .begin = begin,
                             .end = end,
@@ -1864,13 +1941,6 @@ pub fn findBestSplit(
                             .prop_lo = lane,
                             .prop_hi = num_properties,
                             .prop_stride = n_lanes,
-                            .pred_lo = lane,
-                            .pred_hi = num_predictors,
-                            .pred_stride = n_lanes,
-                            .pred_skip = node_pred_index,
-                            .counts_root = counts_root,
-                            .barrier = &barrier,
-                            .barrier_target = &barrier_target,
                         };
                     }
                 }
@@ -1882,22 +1952,13 @@ pub fn findBestSplit(
                     };
                     spawned += 1;
                 }
-                // Only this thread plus the successfully spawned workers
-                // rendezvous; the dispatcher finishes any failed lane's
-                // work itself, so all rows still exist before any sweep.
-                barrier_target.store(@intCast(spawned + 1), .release);
-                // Lane 0 (this thread): rows, rendezvous, sweeps.
-                laneRows(&jobs[0]);
-                _ = barrier.fetchAdd(1, .release);
-                // Failed lanes' rows happen on this thread before the
-                // rendezvous so the spawned workers' sweeps see them too.
-                for (failed[0..n_failed]) |lane| laneRows(&jobs[lane]);
-                while (barrier.load(.acquire) < barrier_target.load(.acquire)) {
-                    std.atomic.spinLoopHint();
-                }
+                // Lane 0 (this thread): sweeps with its own row source.
                 laneSweeps(&jobs[0]);
-                for (failed[0..n_failed]) |lane| laneSweeps(&jobs[lane]);
                 for (threads[0..spawned]) |t| t.join();
+                // Spawn-failure fallback: the failed lanes' properties run
+                // on this thread after the join (the lanes are
+                // independent, so the order does not matter).
+                for (failed[0..n_failed]) |lane| laneSweeps(&jobs[lane]);
             } else {
                 // Sequential: the remaining histogram rows, then the
                 // property passes (the original single-thread form).
@@ -1914,7 +1975,7 @@ pub fn findBestSplit(
                 }
                 if (timing) stat_rows_ns += monoNs() - rows_t0;
                 for (0..num_properties) |prop| {
-                    propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop]);
+                    propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop], null);
                 }
             }
 
