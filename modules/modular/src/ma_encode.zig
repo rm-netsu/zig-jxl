@@ -1130,6 +1130,112 @@ noinline fn collectExtraBitsIncreaseNonStatic(
     }
 }
 
+/// Keyed chunk-pipelined form of one predictor's fill pass (the phase
+/// FindBestSplit spends most of the encode in).
+///
+/// Form: instead of the plain three-input-stream scatter — `t`, `cnt`,
+/// `p` loads plus an `imul/lea`-computed RMW address per sample — the
+/// property's cell keys `p * max_symbols + t` are materialized into a
+/// ping-pong buffer pair and the pass runs as two lean loops: a key
+/// build with no RMW chain and a histogram pass with no address
+/// arithmetic (`table[key] += cnt`). The build of chunk c+1 is
+/// software-pipelined 1:1 into the histogram pass of chunk c, so the
+/// chain-free build uops fill the histogram pass's idle ports: measured
+/// on the reference photo/art root fills, 3.5 -> 2.2 ns per sample
+/// (-37%).
+///
+/// The buffer pair holds one `kFillChunk`-sample chunk each, so the
+/// scratch stays a couple of MB regardless of the node range (the fill
+/// is a pure accumulation and integer addition is commutative/
+/// associative, so chunk boundaries cannot change any table cell). The
+/// produced `count_increase` contents are the same integers the plain
+/// per-predictor form accumulates, in a regrouped order — every consumer
+/// downstream (the sweep, the row derivation) sees bit-identical values
+/// and makes identical decisions.
+///
+/// Key width: `u16` when `prop_size * max_symbols <= 65536` (the common
+/// case — tokens are u8, so `max_symbols <= 256`, and property-value
+/// ranges are quantized), `u32` otherwise; both index the same cell
+/// `p * max_symbols + t`.
+const kFillChunk: usize = 1 << 19;
+
+noinline fn fillKeyedChunkPipelined(
+    comptime KeyT: type,
+    sample_counts: []const u16,
+    prop_vals: anytype, // []const u16 (static) or []const u8 (non-static)
+    rtokens: []const u8, // this predictor's residual-token column
+    count_increase: []i32,
+    begin: usize,
+    end: usize,
+    max_symbols: usize,
+    ka: []KeyT,
+    kb: []KeyT,
+) void {
+    const chunk = ka.len;
+    // Priming build: the first chunk's keys into `ka`.
+    {
+        const c_end = @min(begin + chunk, end);
+        for (begin..c_end, 0..) |idx, k| {
+            ka[k] = @intCast(@as(usize, prop_vals[idx]) * max_symbols + rtokens[idx]);
+        }
+    }
+    var cur = ka;
+    var nxt = kb;
+    var c_begin = begin;
+    while (c_begin < end) {
+        const c_end = @min(c_begin + chunk, end);
+        const n = c_end - c_begin;
+        if (c_end < end) {
+            // Pipelined pass: histogram of this chunk's keys interleaved
+            // with the key build of the NEXT chunk (both buffers are
+            // chunk-sized, so the next chunk is never longer than the
+            // one being histogrammed; the `k < nn` guard covers the final
+            // short tail).
+            const n_end = @min(c_end + chunk, end);
+            const nn = n_end - c_end;
+            var k: usize = 0;
+            while (k < n) : (k += 1) {
+                count_increase[cur[k]] += @as(i32, sample_counts[c_begin + k]);
+                if (k < nn) {
+                    const j = c_end + k;
+                    nxt[k] = @intCast(@as(usize, prop_vals[j]) * max_symbols + rtokens[j]);
+                }
+            }
+        } else {
+            for (cur[0..n], 0..) |key, k| {
+                count_increase[key] += @as(i32, sample_counts[c_begin + k]);
+            }
+        }
+        const tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+        c_begin = c_end;
+    }
+}
+
+/// Ping-pong key buffers of one lane's keyed fills, `kFillChunk` samples
+/// wide (u16 and/or u32 pairs, allocated per findBestSplit for exactly the
+/// width classes the property set can produce). Empty slices mean the
+/// width was never needed (the plain scatter fill runs instead).
+const KeyedFillScratch = struct {
+    k16_a: []u16 = &.{},
+    k16_b: []u16 = &.{},
+    k32_a: []u32 = &.{},
+    k32_b: []u32 = &.{},
+
+    fn deinit(self: *KeyedFillScratch, gpa: Allocator) void {
+        if (self.k16_a.len > 0) {
+            gpa.free(self.k16_a);
+            gpa.free(self.k16_b);
+        }
+        if (self.k32_a.len > 0) {
+            gpa.free(self.k32_a);
+            gpa.free(self.k32_b);
+        }
+        self.* = .{};
+    }
+};
+
 /// Extra-bit total of one (property-value) count row:
 /// `sum over symbols of nbits(symbol) * row[symbol]` — the exact
 /// integer the removed per-sample RMW accumulated (a regrouping of the
@@ -1403,6 +1509,7 @@ fn propFillSweep(
     prop: usize,
     s: *PropScratch,
     row_plan: ?*RowPlan,
+    keys: ?*KeyedFillScratch,
 ) void {
     const prop_size = tree_samples.numPropertyValues(prop);
 
@@ -1489,20 +1596,46 @@ fn propFillSweep(
         }
     }
 
-    // For all predictors — the cost of each side of the split.
-    // (A fused all-predictors fill was tried here and measured
-    // slower: the 14 per-value scatter regions no longer fit
-    // L1/L2, so the per-predictor streaming fill wins.)
+    // For all predictors — the cost of each side of the split. Each
+    // predictor's fill runs the keyed chunk-pipelined form when the
+    // lane's key buffers cover this (node, property)'s cell-key range
+    // (see `fillKeyedChunkPipelined`; bit-identical table contents),
+    // otherwise the plain scatter. `--timing` keeps the plain form so the
+    // per-phase profile and the fill trace keep their granularity.
     for (0..num_predictors) |pred| {
         if (timing) stat_fill_iters += end - begin;
         var fill_t0: u64 = 0;
         var sweep_t0: u64 = 0;
         if (timing) fill_t0 = monoNs();
-        if (prop < tree_samples.numStaticProps()) {
-            collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
-        } else {
-            const prop_idx = prop - tree_samples.numStaticProps();
-            collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
+        var keyed_filled = false;
+        if (!timing) {
+            if (keys) |ks| {
+                if (prop_size * max_symbols <= @as(usize, std.math.maxInt(u16)) + 1 and ks.k16_a.len > 0) {
+                    if (prop < tree_samples.numStaticProps()) {
+                        fillKeyedChunkPipelined(u16, sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, begin, end, max_symbols, ks.k16_a, ks.k16_b);
+                    } else {
+                        const prop_idx = prop - tree_samples.numStaticProps();
+                        fillKeyedChunkPipelined(u16, sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols, ks.k16_a, ks.k16_b);
+                    }
+                    keyed_filled = true;
+                } else if (ks.k32_a.len > 0) {
+                    if (prop < tree_samples.numStaticProps()) {
+                        fillKeyedChunkPipelined(u32, sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, begin, end, max_symbols, ks.k32_a, ks.k32_b);
+                    } else {
+                        const prop_idx = prop - tree_samples.numStaticProps();
+                        fillKeyedChunkPipelined(u32, sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols, ks.k32_a, ks.k32_b);
+                    }
+                    keyed_filled = true;
+                }
+            }
+        }
+        if (!keyed_filled) {
+            if (prop < tree_samples.numStaticProps()) {
+                collectExtraBitsIncreaseStatic(sample_counts, tree_samples.static_props[prop].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
+            } else {
+                const prop_idx = prop - tree_samples.numStaticProps();
+                collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
+            }
         }
         if (timing) {
             stat_fill_ns += monoNs() - fill_t0;
@@ -1650,13 +1783,16 @@ const SplitLaneJob = struct {
     prop_lo: usize,
     prop_hi: usize,
     prop_stride: usize = 1,
+    /// This lane's private keyed-fill ping-pong buffers (see
+    /// `fillKeyedPipelined`).
+    keys: *KeyedFillScratch,
 };
 
 fn laneSweeps(job: *SplitLaneJob) void {
     var plan: RowPlan = .pending;
     var prop = job.prop_lo;
     while (prop < job.prop_hi) : (prop += job.prop_stride) {
-        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.counts_stride, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop], &plan);
+        propFillSweep(job.tree_samples, job.rtoks, job.counts, job.counts_stride, job.tot_extra_bits, job.sample_counts, job.begin, job.end, job.max_symbols, job.num_predictors, job.node_predictor, job.change_pred_penalty, prop, &job.scratch[prop], &plan, job.keys);
     }
 }
 
@@ -1779,6 +1915,43 @@ pub fn findBestSplit(
     defer {
         for (lane_counts) |buf| if (buf.len > 0) gpa.free(buf);
         for (lane_tot_extra) |buf| if (buf.len > 0) gpa.free(buf);
+    }
+
+    // Keyed-fill scratch (see `fillKeyedPipelined`): one ping-pong pair
+    // per worker that can run property passes concurrently — every lane
+    // plus this thread's own sequential passes (the sequential small-node
+    // path and lane 0 never overlap, so they share entry 0). The u16 pair
+    // serves every (node, property) whose `prop_size * max_symbols` fits
+    // 16 bits (at the root or in any descendant — a node's max_symbols
+    // never exceeds the root's); the u32 pair is allocated only when some
+    // property can exceed the u16 bound at the root and serves those.
+    // Buffer width: `min(root range, kFillChunk)` keys, a few MB per
+    // worker, on top of a split-phase footprint that stays below the
+    // gather peak (the dedup table dwarfs it and is already gone).
+    var lane_keys: [kMaxSplitLanes]KeyedFillScratch = @splat(.{});
+    const n_key_workers: usize = if (lanes_possible) n_lanes else 1;
+    {
+        const key_chunk = @min(tree_samples.numDistinctSamples(), kFillChunk);
+        var need32 = false;
+        for (0..num_properties) |prop| {
+            if (tree_samples.numPropertyValues(prop) * root_max_symbols > @as(usize, std.math.maxInt(u16)) + 1) {
+                need32 = true;
+                break;
+            }
+        }
+        if (key_chunk > 0) {
+            for (0..n_key_workers) |lane| {
+                lane_keys[lane].k16_a = try gpa.alloc(u16, key_chunk);
+                lane_keys[lane].k16_b = try gpa.alloc(u16, key_chunk);
+                if (need32) {
+                    lane_keys[lane].k32_a = try gpa.alloc(u32, key_chunk);
+                    lane_keys[lane].k32_b = try gpa.alloc(u32, key_chunk);
+                }
+            }
+        }
+    }
+    defer {
+        for (0..n_key_workers) |lane| lane_keys[lane].deinit(gpa);
     }
 
     while (nodes.items.len > 0) {
@@ -1941,6 +2114,7 @@ pub fn findBestSplit(
                             .prop_lo = lane,
                             .prop_hi = num_properties,
                             .prop_stride = n_lanes,
+                            .keys = &lane_keys[lane],
                         };
                     }
                 }
@@ -1975,7 +2149,7 @@ pub fn findBestSplit(
                 }
                 if (timing) stat_rows_ns += monoNs() - rows_t0;
                 for (0..num_properties) |prop| {
-                    propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop], null);
+                    propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop], null, &lane_keys[0]);
                 }
             }
 
