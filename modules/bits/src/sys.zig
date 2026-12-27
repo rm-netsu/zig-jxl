@@ -26,6 +26,19 @@ pub fn monotonicNs() u64 {
             _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
             return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
         },
+        .windows => {
+            // The ntdll Rtl* pair is what kernel32's QueryPerformanceCounter
+            // / -Frequency forward to; std itself uses it for its clocks.
+            // The frequency is constant for the process lifetime, but it is
+            // an ~ns-cheap global read — cheaper than caching it safely.
+            var counter: std.os.windows.LARGE_INTEGER = undefined;
+            var freq: std.os.windows.LARGE_INTEGER = undefined;
+            if (!std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
+            if (!std.os.windows.ntdll.RtlQueryPerformanceFrequency(&freq).toBool()) return 0;
+            if (counter < 0 or freq <= 0) return 0;
+            const ns128 = @divTrunc(@as(u128, @intCast(counter)) * std.time.ns_per_s, @as(u128, @intCast(freq)));
+            return @intCast(ns128);
+        },
         // Degenerate elsewhere: stage deltas collapse to 0 ms instead of
         // breaking the build. Platforms get a real port when they need one.
         else => return 0,
@@ -44,6 +57,10 @@ pub fn peakRssBytes() usize {
             const kib = std.fmt.parseInt(usize, it.next() orelse return 0, 10) catch return 0;
             return kib * 1024;
         },
+        .windows => {
+            const pmc = windowsMemoryCounters() orelse return 0;
+            return pmc.PeakWorkingSetSize;
+        },
         else => return 0,
     }
 }
@@ -59,6 +76,10 @@ pub fn rssBytes() usize {
             _ = it.next();
             const pages = std.fmt.parseInt(usize, it.next() orelse return 0, 10) catch return 0;
             return pages * std.heap.pageSize();
+        },
+        .windows => {
+            const pmc = windowsMemoryCounters() orelse return 0;
+            return pmc.WorkingSetSize;
         },
         else => return 0,
     }
@@ -81,6 +102,12 @@ pub fn logLine(line: []const u8) void {
             const fd = log_fd orelse return;
             _ = std.os.linux.write(fd, line.ptr, line.len);
         },
+        // Windows has no /tmp, and no cheap way to open an NT-path file
+        // without the threaded Io API; the lines go to stderr through
+        // std.debug — the same channel the other [timing] lines use (the
+        // CLI/std.debug interleave the Linux file avoids is tolerable
+        // there because every [timing] line already shares that channel).
+        .windows => std.debug.print("{s}", .{line}),
         else => std.debug.print("{s}", .{line}),
     }
 }
@@ -96,6 +123,39 @@ fn linuxReadSmallFile(path: [:0]const u8, buf: []u8) ?[]u8 {
     const n = std.os.linux.read(@intCast(fd), buf.ptr, buf.len);
     if (n <= 0) return null;
     return buf[0..@intCast(n)];
+}
+
+// ---------------------------------------------------------------------
+// Windows memory counters (psapi)
+// ---------------------------------------------------------------------
+
+// kernel32 exports the psapi entry points with a K32 prefix since
+// Windows 7 (psapi.dll only forwards them); kernel32 is on every link
+// line while psapi is not, so the K32 form needs no extra build wiring.
+const PROCESS_MEMORY_COUNTERS = extern struct {
+    cb: std.os.windows.DWORD,
+    PageFaultCount: std.os.windows.DWORD,
+    PeakWorkingSetSize: std.os.windows.SIZE_T,
+    WorkingSetSize: std.os.windows.SIZE_T,
+    QuotaPeakPagedPoolUsage: std.os.windows.SIZE_T,
+    QuotaPagedPoolUsage: std.os.windows.SIZE_T,
+    QuotaPeakNonPagedPoolUsage: std.os.windows.SIZE_T,
+    QuotaNonPagedPoolUsage: std.os.windows.SIZE_T,
+    PagefileUsage: std.os.windows.SIZE_T,
+    PeakPagefileUsage: std.os.windows.SIZE_T,
+};
+
+extern "kernel32" fn K32GetProcessMemoryInfo(
+    process: std.os.windows.HANDLE,
+    counters: *PROCESS_MEMORY_COUNTERS,
+    cb: std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.BOOL;
+
+fn windowsMemoryCounters() ?PROCESS_MEMORY_COUNTERS {
+    var pmc: PROCESS_MEMORY_COUNTERS = undefined;
+    pmc.cb = @sizeOf(PROCESS_MEMORY_COUNTERS);
+    if (!K32GetProcessMemoryInfo(std.os.windows.GetCurrentProcess(), &pmc, @sizeOf(PROCESS_MEMORY_COUNTERS)).toBool()) return null;
+    return pmc;
 }
 
 test {
