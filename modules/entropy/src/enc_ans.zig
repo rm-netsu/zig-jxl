@@ -1455,19 +1455,24 @@ pub fn buildAndEncodeHistograms(
 
     const enc_lz77 = @import("enc_lz77.zig");
     const t_lz = timingStageStart();
-    const tokens_lz77 = try enc_lz77.applyLZ77(allocator, params, num_contexts, tokens, &codes.lz77);
+    const lz77_result = try enc_lz77.applyLZ77(allocator, params, num_contexts, tokens, &codes.lz77);
     timingStageEnd("hist:lz77", t_lz);
     rssProbe("after applyLZ77");
-    var owned_lz77 = tokens_lz77;
+    // Ownership: the RLE method compacts `tokens` in place (nothing new to
+    // own); the hash-chain methods return fresh lists that move into
+    // `tokens` below (adopted) or die here.
+    var owned_streams: ?[]std.ArrayList(Token) = switch (lz77_result) {
+        .streams => |s| s,
+        else => null,
+    };
     defer {
-        // If not adopted below, free the processed streams.
-        if (owned_lz77.len > 0 and !codes.lz77.enabled) {
-            for (owned_lz77) |*l| l.deinit(allocator);
+        if (owned_streams) |s| {
+            for (s) |*l| l.deinit(allocator);
+            allocator.free(s);
         }
-        if (owned_lz77.len > 0) allocator.free(owned_lz77);
-        owned_lz77 = &.{};
+        owned_streams = null;
     }
-    if (tokens_lz77.len > 0) codes.lz77.enabled = true;
+    if (lz77_result != .not_applied) codes.lz77.enabled = true;
 
     var cost: usize = 0;
     const max_contexts = @min(num_contexts, enc_cluster.k_clusters_limit);
@@ -1488,11 +1493,18 @@ pub fn buildAndEncodeHistograms(
             cost += size_writer.size;
         }
         num_contexts += 1;
-        // tokens = std::move(tokens_lz77)
-        for (tokens, 0..) |*stream, i| {
-            stream.deinit(allocator);
-            stream.* = tokens_lz77[i];
+        if (lz77_result == .streams) {
+            // tokens = std::move(tokens_lz77)
+            for (tokens, 0..) |*stream, i| {
+                stream.deinit(allocator);
+                stream.* = lz77_result.streams[i];
+            }
+            // The lists moved into `tokens`; the array that held them is
+            // a shell now — free it and drop our ownership.
+            allocator.free(lz77_result.streams);
+            owned_streams = null;
         }
+        // .applied_in_place: `tokens` already holds the compacted streams.
         rssProbe("after lz77 adoption");
     }
 

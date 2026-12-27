@@ -115,6 +115,19 @@ const SymbolCostEstimator = struct {
     }
 };
 
+/// Result of `applyLZ77`. The RLE method compacts the streams IN PLACE
+/// (an accepted run of `min_length >= 3` tokens becomes 2, everything
+/// else copies 1:1, so the write index never passes the read index — no
+/// second token block is ever materialized, where the old form allocated
+/// a full copy of every stream); the hash-chain methods cannot guarantee
+/// that (their distance/length pairs can expand short matches) and keep
+/// returning fresh lists that the caller either adopts or frees.
+pub const Lz77Result = union(enum) {
+    not_applied,
+    applied_in_place,
+    streams: []std.ArrayList(Token),
+};
+
 /// Port of `ApplyLZ77_RLE`.
 ///
 /// Two passes over the token block: the decision pass computes the
@@ -123,17 +136,16 @@ const SymbolCostEstimator = struct {
 /// case — the common one for photographic input, where runs are short
 /// and RLE loses — then allocates nothing beyond the cost table), and
 /// the materializing pass runs only after the accept decision, replaying
-/// the recorded decisions. The single-pass form built a full second copy
-/// of every token stream up front and threw it away on rejection — a
-/// transient as large as the whole token block (several hundred MB on
-/// 10 MP images).
+/// the recorded decisions IN PLACE (see `Lz77Result` — the old form built
+/// a full second copy of every token stream; several hundred MB on 10 MP
+/// images).
 fn applyLZ77RLE(
     allocator: std.mem.Allocator,
     params: *const HistogramParams,
     num_contexts: usize,
-    tokens: []const std.ArrayList(Token),
+    tokens: []std.ArrayList(Token),
     lz77: *const LZ77Params,
-) ![]std.ArrayList(Token) {
+) !bool {
     var sce = try SymbolCostEstimator.init(allocator, num_contexts, params.force_huffman, tokens, lz77);
     defer sce.deinit();
     var bit_decrease: f32 = 0;
@@ -193,22 +205,22 @@ fn applyLZ77RLE(
     }
 
     if (bit_decrease <= @as(f32, @floatFromInt(total_symbols)) * 0.2 + 16) {
-        return &.{};
+        return false;
     }
 
-    // Materializing pass (accepted): re-walk the same runs and replay the
-    // recorded decisions — the run boundaries depend only on the token
-    // values, so the output is the single-pass form's exactly.
-    const tokens_lz77 = try allocator.alloc(std.ArrayList(Token), tokens.len);
-    for (tokens_lz77) |*t| t.* = .empty;
-    errdefer {
-        for (tokens_lz77) |*t| t.deinit(allocator);
-        allocator.free(tokens_lz77);
-    }
+    // In-place materializing pass (accepted): re-walk the same runs and
+    // replay the recorded decisions — the run boundaries depend only on
+    // the token values, so the output is the single-pass form's exactly.
+    // Every accepted run (`num_to_copy >= min_length >= 3`) is replaced by
+    // 2 tokens and everything else copies 1:1, so the write index `j`
+    // never passes the read index `i` and the compaction happens inside
+    // each stream's own buffer (no second token block, no adoption swap;
+    // the retained capacity is released with the list itself).
+    std.debug.assert(lz77.min_length >= 2);
     base = 0;
-    for (tokens, 0..) |in, stream_index| {
+    for (tokens, 0..) |*in, stream_index| {
         const distance_multiplier: usize = if (params.image_widths.len > stream_index) params.image_widths[stream_index] else 0;
-        const out = &tokens_lz77[stream_index];
+        var j: usize = 0; // write index (never passes the read index)
         var i: usize = 0;
         while (i < in.items.len) : (i += 1) {
             var num_to_copy: usize = 0;
@@ -224,28 +236,33 @@ fn applyLZ77RLE(
                 }
             }
             if (num_to_copy == 0) {
-                try out.append(allocator, in.items[i]);
+                in.items[j] = in.items[i];
+                j += 1;
                 continue;
             }
             const lz77_len = num_to_copy -% lz77.min_length;
             const bit = base + i;
             const run_accepted = (accepted[bit / 64] >> @intCast(bit % 64)) & 1 != 0;
             if (num_to_copy < lz77.min_length or !run_accepted) {
-                for (0..num_to_copy) |j| {
-                    try out.append(allocator, in.items[i + j]);
+                for (0..num_to_copy) |q| {
+                    in.items[j] = in.items[i + q];
+                    j += 1;
                 }
                 i += num_to_copy - 1;
                 continue;
             }
             // Output the LZ77 length.
-            try out.append(allocator, Token.initLz77(in.items[i].contextOf(), @intCast(lz77_len)));
+            in.items[j] = Token.initLz77(in.items[i].contextOf(), @intCast(lz77_len));
+            j += 1;
             i += num_to_copy - 1;
             // Output the LZ77 copy distance.
-            try out.append(allocator, Token.init(@intCast(lz77.nonserialized_distance_context), @intCast(distance_symbol)));
+            in.items[j] = Token.init(@intCast(lz77.nonserialized_distance_context), @intCast(distance_symbol));
+            j += 1;
         }
+        in.shrinkRetainingCapacity(j);
         base += in.items.len;
     }
-    return tokens_lz77;
+    return true;
 }
 
 /// Hash chain for LZ77 matching (port of libjxl `HashChain`).
@@ -855,19 +872,28 @@ fn applyLZ77Optimal(
     return tokens_lz77;
 }
 
-/// Port of `jxl::ApplyLZ77` dispatcher. Returns an empty slice if LZ77 is
-/// not beneficial (caller keeps original tokens).
+/// Port of `jxl::ApplyLZ77` dispatcher (see `Lz77Result` for the return
+/// forms; `not_applied` means the caller keeps its original tokens).
 pub fn applyLZ77(
     allocator: std.mem.Allocator,
     params: *const HistogramParams,
     num_contexts: usize,
-    tokens: []const std.ArrayList(Token),
+    tokens: []std.ArrayList(Token),
     lz77: *const LZ77Params,
-) ![]std.ArrayList(Token) {
+) !Lz77Result {
     switch (params.lz77_method) {
-        .kRLE => return applyLZ77RLE(allocator, params, num_contexts, tokens, lz77),
-        .kLZ77 => return applyLZ77LZ77(allocator, params, num_contexts, tokens, lz77),
-        .kOptimal => return applyLZ77Optimal(allocator, params, num_contexts, tokens, lz77),
-        .kNone => return &.{},
+        .kRLE => return if (try applyLZ77RLE(allocator, params, num_contexts, tokens, lz77)) .applied_in_place else .not_applied,
+        // The hash-chain methods return an empty slice when LZ77 is not
+        // beneficial — normalize that to `not_applied` (the caller's
+        // `tokens` stay untouched, exactly like the old len==0 contract).
+        .kLZ77 => {
+            const s = try applyLZ77LZ77(allocator, params, num_contexts, tokens, lz77);
+            return if (s.len == 0) .not_applied else .{ .streams = s };
+        },
+        .kOptimal => {
+            const s = try applyLZ77Optimal(allocator, params, num_contexts, tokens, lz77);
+            return if (s.len == 0) .not_applied else .{ .streams = s };
+        },
+        .kNone => return .not_applied,
     }
 }
