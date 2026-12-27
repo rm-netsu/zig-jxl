@@ -29,7 +29,8 @@ Corpus totals:
 | encoder | settings | bytes | vs `cjxl -d 0 -e 7` |
 |---|---|---:|---:|
 | cjxl | `-d 0 -e 7` (default effort) | 13,683,992 | — |
-| **zig-jxl** | **`-e 7` (default)** | **13,432,397** | **−1.8%** |
+| **zig-jxl** | **`-e 7` (default, pre-2026-12-27)** | **13,379,397** | **−2.2%** |
+| **zig-jxl** | **`-e 7` (current default)** | **13,329,416** | **−2.6%** |
 | zig-jxl | `-e 7 --nb-repeats 1` (full-pixel training) | 13,270,173 | −3.0% |
 | cjxl | `-d 0 -e 9` | 13,311,401 | −2.7% |
 | **zig-jxl** | **`-e 9` (default)** | **12,833,126** | **−6.2%** (−3.6% vs cjxl e9) |
@@ -38,15 +39,24 @@ Corpus totals:
 | zig-jxl | `-e 10 --nb-repeats 1` (b05ea7c measurement) | 12,763,962 | −6.7% (+0.6% vs cjxl e10) |
 | cjxl | `-d 0 -e 7 -R 1` (squeeze) | 17,615,495 | +28.7% |
 
+The pre-2026-12-27 default row is the per-image column below re-summed
+(the old 13,432,397 total predated the final predictor-policy details
+and was internally inconsistent with its own per-image column); the
+2026-12-27 effort-7 tier round took another 0.37% off (see its section
+at the bottom).
+
 Read: zig-jxl's **default** beats cjxl's default on 6 of 7 images
 (−3.1%…−11.9%, the exception being the noisiest photo at +0.5%) and by
-−1.8% corpus total, while training its tree on a 50% pixel sample —
+−2.2% corpus total (−2.6% after the effort-7 tier round), while training
+its tree on a 50% pixel sample —
 exactly the sampling discipline cjxl itself uses at effort 7; asking
 for the full-pixel training back (`--nb-repeats 1`) restores the
 previous −3.0% total (cjxl beaten on every image). At efforts 9-10 both
 encoders sample 65%, and zig-jxl's default `-e 9` still beats cjxl's
 `-e 9` by 3.6% corpus total (−0.9%…−14.9% per image) at 0.39% above
-its own full-training sizes.
+its own full-training sizes. Beyond the ladder, `-e 11` (the
+2026-12-27 kTectonicPlate port) picks per-image attempt winners and
+measures −8..−10% vs `-e 10` on the two images run at that tier so far.
 
 Per image (PNG size, then lossless JXL size; the zig-jxl e9/e10 columns
 are the b05ea7c full-pixel-training measurements, kept for reference —
@@ -530,3 +540,49 @@ reservation/instrumentation round
   95755fe16331 (the round's instrumentation established this
   composition; the requested column capacity itself shrank 146 → 132 MiB
   via the precise reservations).
+
+## Effort-7 tier round: property-value budget 256 + kBest hybrid-uint
+
+The default tier took two slower-tier parameters as measured deviations
+from libjxl's kSquirrel (see `devlog/2026-12-27-e7-tier-mpv-uint.md`):
+`max_property_values` 96 -> 256 and `uint_method` kFast -> kBest. The
+A/B on this corpus (interleaved medians, ReleaseFast, 2 cores):
+
+| image | before | after | Δsize | ΔCPU | RSS |
+|---|---:|---:|---:|---:|---:|
+| 11a5987e3405 | 2,398,103 | 2,388,406 | −0.40% | +7.9% | flat |
+| 573278cb8be8 | 2,371,310 | 2,355,643 | −0.66% | +7.7% | flat |
+| 845a3c4387b3 | 2,148,712 | 2,138,621 | −0.47% | +6.2% | flat |
+| 95755fe16331 | 5,124,281 | 5,116,096 | −0.16% | +6.3% | flat |
+| c66d1981bb39 | 71,442 | 70,122 | −1.85% | +18.3% | flat |
+| c73843eea746 | 173,685 | 172,111 | −0.91% | +8.1% | flat |
+| d985d99c84fd | 1,091,864 | 1,088,417 | −0.32% | +6.5% | flat |
+| **total** | **13,379,397** | **13,329,416** | **−0.37%** | **+7.0%** | |
+
+Every image gets smaller; efforts 1-6/8-10 and all non-e7 modes are
+byte-identical. The devlog carries the full knob matrix that selected
+these two — the rejected candidates (node threshold, entropy-set
+upgrades, wider property sets, sampling and group-size changes) measured
+either zero ratio, or ratio at a cost that belongs to the e8-e10 ladder
+or to the e11 attempt matrix that landed the same day.
+
+## Effort 11: the kTectonicPlate expert tier
+
+`-e 11 --allow-expert-options` (the 2026-12-27 port of cjxl's expert
+tier) encodes 2 + 24/20 kGlacier-frame attempts per image and keeps the
+smallest codestream; every attempt trains with the previous-channel
+reference properties that no e1-e10 tier reaches. Measured on the two
+images whose e11 cost fits this round's budget (ReleaseFast, 2 cores;
+e9/e10 columns from the tables above):
+
+| image | e7 default | e10 full-training | zig-jxl e11 | cjxl e11 | e11 wall |
+|---|---:|---:|---:|---:|---:|
+| c66d1981bb39 | 70,122 | 62,653 | **57,787** | 56,888 | 3m33s |
+| c73843eea746 | 172,111 | 167,623 | **150,646** | 151,654 | 6m47s |
+
+−7.8% / −10.1% vs the e10 ladder on these two, −0.7%…+1.6% vs cjxl's
+own e11 (per-image attempt winners differ), both directions decode
+pixel-exactly under the other implementation's tools. The e11 CPU cost
+is the cjxl-documented "extreme compute" and scales with the e10 ladder
+per attempt; peak RSS stays one attempt's (attempts run sequentially,
+each with the encoder's internal lanes).

@@ -715,9 +715,15 @@ pub const detail = struct {
                 offset,
             );
         }
-        if (!nec and compute_properties) {
+        if (compute_properties) {
             offset += 1; // weighted::kNumProperties
-            // Extra properties from reference channels.
+            // Extra properties from reference channels. The NEC paths
+            // copy these too: trees can split on reference properties
+            // (any codestream written by cjxl -e 11, and this encoder's
+            // effort-11 attempts), so the property slots >= kNumNonref
+            // are live for the tree lookup and the training gather
+            // alike — the pre-effort-11 "training never reads them"
+            // assumption no longer holds.
             const refs = references.?;
             if (refs.w > 0) {
                 const rp = refs.plane.row(x);
@@ -967,9 +973,9 @@ pub fn predictLearnAll(
 }
 
 /// No-edge-cases form of `predictLearnAll` (valid for x > 1, x + 2 < w,
-/// y > 1). The skipped reference-channel copy only affects property slots
-/// >= kNumNonrefProperties, which tree training never reads, so the
-/// gathered samples are identical to the general path on interior pixels.
+/// y > 1). The skipped edge fallbacks never trigger there, so the
+/// computed properties (reference channels included) are identical to
+/// the general path on interior pixels.
 pub fn predictLearnAllNEC(
     p: Properties,
     w: usize,

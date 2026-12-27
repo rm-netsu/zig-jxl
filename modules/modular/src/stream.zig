@@ -884,7 +884,12 @@ fn gatherTreeData(
     const properties = try allocator.alloc(pixel_type, context_predict.kNumNonrefProperties + context_predict.kExtraPropsPerChannel * @as(usize, @intCast(opts.max_properties)));
     defer allocator.free(properties);
 
-    var references = try Channel.create(allocator, @as(usize, @intCast(opts.max_properties)), ch.w, 0, 0);
+    // The references plane carries kExtraPropsPerChannel (4) entries per
+    // referenced channel (|v|, v, |v - pred|, v - pred — precomputeReferences
+    // writes base[c * 4 + k]), like the tokenize/decode paths' num_props -
+    // kNumNonrefProperties plane. (max_properties was always 0 before the
+    // effort-11 attempts, so this channel was never wider than zero.)
+    var references = try Channel.create(allocator, context_predict.kExtraPropsPerChannel * @as(usize, @intCast(opts.max_properties)), ch.w, 0, 0);
     defer references.deinit();
     var wp_learn = try weighted.State.create(allocator, wp_header, ch.w, ch.h);
     defer wp_learn.deinit(allocator);

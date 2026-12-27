@@ -180,6 +180,38 @@ pub const EncodeOptions = struct {
     /// multi-pass AC. `progressive` (-p) implies `.progressive` (the
     /// `progressive_passes_dc_vlf_lf_full_ac` mode).
     progressive_ac: lossy_mod.ProgressiveAc = .off,
+    /// libjxl `ModularOptions::max_properties` (0 = off, the libjxl
+    /// default at every reachable effort): the number of previous
+    /// channels whose reference properties join the tree-training
+    /// property list. Capped by the channel count at use, exactly like
+    /// enc_modular.cc's `min(max_properties, num_extra_channels +
+    /// (IsGray ? 0 : 2))`. The effort-11 attempts set 4; tree training
+    /// and tokenization both already support reference properties.
+    max_properties: u32 = 0,
+    /// libjxl `ModularOptions::TreeMode::kNoWP`: train without the
+    /// weighted predictor — the WP property and the Weighted leaf
+    /// candidate are removed from the tree search and the weighted
+    /// predictor-mode search is skipped (libjxl gates it on
+    /// `PredictorHasWeighted(options.predictor)`; the NoWP mode removes
+    /// Weighted from the candidate set, so the search can never apply).
+    /// The stream WP headers stay at mode 0, like libjxl's.
+    wp_tree_mode_no_wp: bool = false,
+    /// libjxl `ModularOptions::predictor` for tree training: the
+    /// candidate leaf-predictor set (`.zero` a single zero-leaf tree,
+    /// `.best` {Weighted, Gradient}, `.weighted`/`.select`/`.gradient`
+    /// single-set trees, `.variable` the full 14-predictor set).
+    /// null keeps this port's Variable default. The tree token stream
+    /// only ever writes decoder-side predictors, so any set is
+    /// codestream-valid.
+    predictor_override: ?options.Predictor = null,
+    /// Full-fidelity `nb_repeats` override (libjxl `options.nb_repeats`):
+    /// scales BOTH the tree-gather sampling fraction and the
+    /// property-quantization sample fraction — unlike
+    /// `nb_repeats_override`, which rescales the gather phase only.
+    /// Used by the effort-11 attempts (0 makes training sample nothing,
+    /// producing the single-leaf tree of libjxl's `LearnTree` no-sample
+    /// path); null keeps the effort tier's value.
+    nb_repeats_full: ?f32 = null,
 };
 
 /// libjxl SpeedTier (enum value = 10 - cjxl effort).
@@ -1012,8 +1044,11 @@ const FrameEncoder = struct {
             try enc_transforms.tryLocalRct(self.allocator, image, tier.nb_rcts, transform_list);
         }
         // Weighted-predictor mode search (libjxl: kTortoise/kGlacier try 5
-        // modes, kKitten 2, the rest keeps mode 0).
-        if (tier.wp_modes > 1) {
+        // modes, kKitten 2, the rest keeps mode 0). Gated exactly like
+        // libjxl's `PredictorHasWeighted(options.predictor) && tree mode
+        // != kNoWP` — the NoWP mode removes Weighted from the candidate
+        // set, so there is nothing for a searched mode to change.
+        if (tier.wp_modes > 1 and predictorHasWeighted(self.predictorSet()) and !self.opts.wp_tree_mode_no_wp) {
             return try enc_transforms.searchWpMode(self.allocator, image, tier.wp_modes);
         }
         return context_predict.weighted.Header.defaults;
@@ -1260,23 +1295,26 @@ const FrameEncoder = struct {
     /// extra candidates cost a few tree bits and training time, never
     /// correctness (the tree token stream codes spec predictor enums, so
     /// the candidate set is purely an encoder-side search decision).
+    /// `predictor_override` (the effort-11 attempt knob) replaces the set.
     fn predictorSet(self: *const FrameEncoder) options.Predictor {
-        _ = self;
-        return .variable;
+        return self.opts.predictor_override orelse .variable;
     }
 
     fn trainAndTokenize(self: *FrameEncoder) !void {
         const tier = self.tier;
         self.modular_options.max_chan_size = self.fd.group_dim;
         self.modular_options.predictor = self.predictorSet();
+        self.modular_options.wp_tree_mode = if (self.opts.wp_tree_mode_no_wp) .no_wp else .default;
         // Tier sampling (libjxl `nb_repeats` ladder): GatherTreeData
         // samples this fraction of pixels; CollectPixelSamples (property
         // quantization) uses the same field x0.1 inside trainTree. The
         // EncodeOptions override scales only the gather phase, so
         // `--nb-repeats 1` reproduces the pre-sampling full-training
-        // behavior bit-exactly.
-        self.modular_options.nb_repeats = tier.nb_repeats;
-        self.modular_options.nb_repeats_gather = self.opts.nb_repeats_override;
+        // behavior bit-exactly. `nb_repeats_full` (the effort-11 attempt
+        // knob) is libjxl's options.nb_repeats verbatim: it rescales both
+        // fractions, with 0 producing the single-leaf no-sample tree.
+        self.modular_options.nb_repeats = self.opts.nb_repeats_full orelse tier.nb_repeats;
+        self.modular_options.nb_repeats_gather = self.opts.nb_repeats_override orelse self.opts.nb_repeats_full;
         stream.timing = timing;
         enc_ans.timing = timing;
         {
@@ -1309,7 +1347,10 @@ const FrameEncoder = struct {
             // above kTortoise.
             const prop_order = [_]u32{ 0, 1, 15, 9, 10, 11, 12, 13, 14, 2, 3, 4, 5, 6, 7, 8 };
             const n = tier.n_props;
-            var props_buf: [prop_order.len]u32 = undefined;
+            // + 4 * max_properties reference properties can follow the
+            // prop_order slice (see below), so the buffer carries the
+            // worst case.
+            var props_buf: [prop_order.len + 4 * 4]u32 = undefined;
             @memcpy(props_buf[0..n], prop_order[0..n]);
             var n_props = n;
             if (self.num_streams < 30 and tier.drop_group_prop_few_streams) {
@@ -1317,6 +1358,33 @@ const FrameEncoder = struct {
                 std.mem.copyForwards(u32, props_buf[1 .. n - 1], props_buf[2..n]);
                 n_props = n - 1;
             }
+            // Previous-channel reference properties (libjxl enc_modular.cc:
+            // `max_properties` capped by the channel count —
+            // `min(max_properties, num_extra_channels + (IsGray ? 0 : 2))`).
+            // Tiers above kTortoise take each previous channel's gradient
+            // (property kNumNonrefProperties + i*4 + 3); kTortoise/kGlacier
+            // take all four properties of every previous channel. Tree
+            // training and tokenization both already handle reference
+            // properties (the decoder-side property list does too); the
+            // knob was simply unreachable from the encoder before the
+            // effort-11 attempts.
+            const n_extra = self.metadata.extra_channel_info.items.len;
+            const ref_cap: u32 = @intCast(n_extra + @as(usize, if (self.inGray()) 0 else 2));
+            const max_ref = @min(self.opts.max_properties, ref_cap);
+            if (max_ref > 0) {
+                if (self.opts.effort >= 9) {
+                    for (0..4 * @as(usize, max_ref)) |i| {
+                        props_buf[n_props] = @intCast(context_predict.kNumNonrefProperties + i);
+                        n_props += 1;
+                    }
+                } else {
+                    for (0..max_ref) |i| {
+                        props_buf[n_props] = @intCast(context_predict.kNumNonrefProperties + i * 4 + 3);
+                        n_props += 1;
+                    }
+                }
+            }
+            self.modular_options.max_properties = max_ref;
             self.modular_options.splitting_heuristics_properties = props_buf[0..n_props];
             self.modular_options.max_property_values = tier.max_property_values;
             self.modular_options.splitting_heuristics_node_threshold = tier.node_threshold;
@@ -1831,6 +1899,224 @@ pub fn encodeFloat(allocator: Allocator, pixels: *const FloatPixelBuffer, opts: 
     try writeCodestreamHeaders(&fe, writer);
     if (phase.ref_frame) |rf| appendFrameBytes(writer, rf);
     try writeFrame(&fe, writer, &phase);
+}
+
+/// Port of `PredictorHasWeighted` (context_predict.h): true for the
+/// predictor sets that include Weighted — the only sets the
+/// weighted-predictor mode search and the per-stream WP headers can apply
+/// to.
+fn predictorHasWeighted(p: options.Predictor) bool {
+    return switch (p) {
+        .weighted, .best, .variable => true,
+        else => false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Effort 11: the kTectonicPlate expert tier (enc_frame.cc's
+// TectonicPlateSettingsLessPalette / MorePalette + the EncodeFrame driver)
+// ---------------------------------------------------------------------------
+
+/// One effort-11 attempt (libjxl `TectonicPlateSettings*`): the knobs a
+/// kGlacier-frame encode varies. Every attempt runs at effort 10 with
+/// `max_properties = 4` (libjxl hard-codes both); `nb_repeats` is libjxl's
+/// `options.nb_repeats` verbatim (gather AND property-quantization
+/// fractions); `chan_pre` / `chan_group` are cjxl's
+/// `--modular_channel_colors_global_percent` / `_group_percent`.
+const TectonicAttempt = struct {
+    gshift: u32,
+    palette_colors: i32,
+    chan_pre: f32,
+    chan_group: f32,
+    nb_repeats: f32,
+    no_wp: bool,
+    predictor: options.Predictor,
+    patches: enc_patches.PatchOverride,
+};
+
+/// The two palette-probe attempts (libjxl `EncodeFrame`, kTectonicPlate):
+/// the non-paletted slow-config probe and the Zero-predictor paletted
+/// probe; their sizes decide the LessPalette/MorePalette attempt matrix.
+const tectonic_probes = [2]TectonicAttempt{
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.01, .no_wp = true, .predictor = .zero, .patches = .off },
+};
+
+/// The LessPalette matrix (24 attempts; probe A <= probe B): palette-light
+/// images — group-size, palette and sampling sweeps with NoWP/default tree
+/// modes, Zero/Best/Weighted predictor probes. Transcribed state-by-state
+/// from the libjxl mutation chain (each attempt is the full option set of
+/// that point in the chain, not just the deltas).
+const tectonic_less_palette = [24]TectonicAttempt{
+    .{ .gshift = 0, .palette_colors = 1024, .chan_pre = 95, .chan_group = 0, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 1, .palette_colors = 0, .chan_pre = 0, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = true, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = true, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 0, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.9, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.9, .no_wp = true, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.9, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 1, .palette_colors = 1024, .chan_pre = 95, .chan_group = 0, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 0, .chan_pre = 95, .chan_group = 0, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.95, .no_wp = true, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.95, .no_wp = true, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.5, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 0, .chan_group = 0, .nb_repeats = 0, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .best, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.9, .no_wp = false, .predictor = .best, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 1024, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .weighted, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 0, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .weighted, .patches = .default },
+};
+
+/// The MorePalette matrix (20 attempts; probe A > probe B): the same
+/// skeleton with `palette_colors = 70000` as the palette default and a
+/// `Select`-predictor probe in the tail.
+const tectonic_more_palette = [20]TectonicAttempt{
+    .{ .gshift = 0, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 2, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 1.0, .no_wp = true, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.9, .no_wp = false, .predictor = .variable, .patches = .off },
+    .{ .gshift = 0, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.95, .no_wp = false, .predictor = .variable, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.95, .no_wp = true, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.5, .no_wp = true, .predictor = .variable, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0, .no_wp = false, .predictor = .zero, .patches = .default },
+    .{ .gshift = 3, .palette_colors = 0, .chan_pre = 0, .chan_group = 80, .nb_repeats = 0.01, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.01, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 0, .palette_colors = 70000, .chan_pre = 0, .chan_group = 0, .nb_repeats = 1.0, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 1, .palette_colors = 70000, .chan_pre = 95, .chan_group = 0, .nb_repeats = 1.0, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 2, .palette_colors = 70000, .chan_pre = 95, .chan_group = 0, .nb_repeats = 1.0, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 1, .palette_colors = 70000, .chan_pre = 95, .chan_group = 0, .nb_repeats = 0.5, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 2, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.5, .no_wp = false, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 0.5, .no_wp = true, .predictor = .zero, .patches = .off },
+    .{ .gshift = 3, .palette_colors = 70000, .chan_pre = 95, .chan_group = 80, .nb_repeats = 1.0, .no_wp = false, .predictor = .select, .patches = .default },
+};
+
+/// libjxl TectonicPlateSettings*: every attempt is a kGlacier frame with
+/// `max_properties = 4`; the attempt knobs ride on the user's other
+/// options (icc/color metadata, colorspace, resampling, responsive/
+/// progressive stay as given). `--nb-repeats` is an attempt-owned knob at
+/// effort 11 (libjxl's matrices overwrite `options.nb_repeats`).
+fn tectonicOpts(base: EncodeOptions, a: TectonicAttempt) EncodeOptions {
+    var o = base;
+    o.effort = 10;
+    o.max_properties = 4;
+    o.group_size_shift = a.gshift;
+    o.palette_colors = a.palette_colors;
+    o.channel_colors_global_percent = a.chan_pre;
+    o.channel_colors_group_percent = a.chan_group;
+    o.nb_repeats_full = a.nb_repeats;
+    o.nb_repeats_override = null;
+    o.wp_tree_mode_no_wp = a.no_wp;
+    o.predictor_override = a.predictor;
+    o.patches = a.patches;
+    o.free_input_pixels = false;
+    return o;
+}
+
+const TectonicError = error{
+    InvalidDistance,
+} || EncodeError;
+
+/// Port of the kTectonicPlate driver (cjxl `-e 11 --allow_expert_options`,
+/// libjxl v0.12.0's "expert" tier): encode the frame with the two palette
+/// probes, pick the LessPalette or MorePalette attempt matrix by their
+/// sizes, encode every attempt and keep the smallest codestream overall.
+///
+/// This port runs the attempts sequentially, each with the regular
+/// encoder's internal lanes — the peak RSS stays one attempt's (a
+/// concurrent-parallel attempt pool, like libjxl's RunOnPool form, would
+/// hold N encoders' peaks); on the many-core boxes where that costs wall
+/// time, the total CPU work is the same.
+///
+/// Restrictions (documented in docs/cli.md): integer input only (no PNM
+/// floats), lossless only (a `-d D` build clamps to effort 10 upstream,
+/// mirroring libjxl's kTectonicPlate-to-kGlacier lossy fallback), no
+/// animations.
+pub fn encodeTectonic(
+    allocator: Allocator,
+    pixels: *PixelBuffer,
+    opts: EncodeOptions,
+    writer: *BitWriter,
+) TectonicError!void {
+    if (opts.distance > 0) return error.InvalidDistance;
+    if (pixels.bitdepth == 0 or pixels.bitdepth > 16) return error.UnsupportedBitDepth;
+    if (pixels.xsize == 0 or pixels.ysize == 0) return error.UnsupportedDimensions;
+
+    var best_bytes: ?[]u8 = null;
+    defer if (best_bytes) |b| allocator.free(b);
+    var best_size: usize = std.math.maxInt(usize);
+    var attempt_index: usize = 0;
+
+    // One attempt: a complete codestream into a scratch writer; the
+    // caller's `pixels` are never freed (attempts pass
+    // free_input_pixels=false), so the same buffer feeds every attempt.
+    var runAttempt = struct {
+        allocator: Allocator,
+        pixels: *PixelBuffer,
+        base: EncodeOptions,
+        best_bytes: *?[]u8,
+        best_size: *usize,
+        index: *usize,
+        fn run(
+            self: *@This(),
+            a: TectonicAttempt,
+            label: []const u8,
+        ) TectonicError!void {
+            var w = BitWriter.init(self.allocator);
+            errdefer w.deinit();
+            try encode(self.allocator, self.pixels, tectonicOpts(self.base, a), &w);
+            w.zeroPadToByte();
+            const bytes = try w.takeBytes();
+            w.deinit();
+            self.index.* += 1;
+            if (timing) {
+                std.debug.print("[tectonic] attempt {d} ({s}): {d} bytes\n", .{ self.index.*, label, bytes.len });
+            }
+            if (bytes.len < self.best_size.*) {
+                if (self.best_bytes.*) |old| self.allocator.free(old);
+                self.best_bytes.* = bytes;
+                self.best_size.* = bytes.len;
+            } else {
+                self.allocator.free(bytes);
+            }
+        }
+    }{
+        .allocator = allocator,
+        .pixels = pixels,
+        .base = opts,
+        .best_bytes = &best_bytes,
+        .best_size = &best_size,
+        .index = &attempt_index,
+    };
+
+    // Phase 1: the two probes.
+    try runAttempt.run(tectonic_probes[0], "probeA");
+    const probe_a = best_size;
+    try runAttempt.run(tectonic_probes[1], "probeB");
+    const probe_b = best_size;
+
+    // Phase 2: the attempt matrix. libjxl's rule: the LessPalette list
+    // when the non-paletted probe is not larger (`<=`), MorePalette when
+    // the paletted probe wins.
+    const more_palette = probe_a > probe_b;
+    const attempts: []const TectonicAttempt = if (more_palette)
+        &tectonic_more_palette
+    else
+        &tectonic_less_palette;
+    for (attempts) |a| {
+        try runAttempt.run(a, if (more_palette) "more" else "less");
+    }
+
+    appendFrameBytes(writer, best_bytes.?);
 }
 
 pub const AnimationError = error{

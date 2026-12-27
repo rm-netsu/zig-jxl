@@ -9,6 +9,8 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                   [--palette-colors N] [--channel-colors-global-pct F]
                   [--channel-colors-group-pct F] [--icc <file.icc>]
                   [--resampling 1|2|4|8] [--effort 1..10] [--group-order 0|1]
+                  [--allow-expert-options]  # permits --effort 11 (cjxl
+                                           # --allow_expert_options)
                   [--patches -1|0|1]   # reference patches (cjxl --patches)
                   [--nb-repeats F]     # MA-tree training sampling fraction
                                        # 0..1 (default: effort tier's
@@ -106,7 +108,24 @@ the full Variable predictor set (all 14 decoder-side predictors as leaf
 candidates) at every effort — a deliberate deviation from libjxl's
 per-tier sets (`Predictor::Best` at efforts 3-9, `Predictor::Zero` for
 squeeze residuals) that measures 2-7% smaller output on art-like images
-and 0.2-0.6% smaller on squeezed frames.
+and 0.2-0.6% smaller on squeezed frames. The effort-7 tier additionally
+takes two slower-tier parameters as measured deviations (the 256
+property-value budget and the kBest hybrid-uint search — see the
+effort-7 tier round in docs/lossless-benchmarks.md).
+
+`--effort 11` (with `--allow-expert-options`, mirroring cjxl's expert
+gate) is the kTectonicPlate tier: a two-probe palette test picks one of
+libjxl's two attempt matrices (24 palette-light / 20 palette-heavy
+variants), every attempt is a complete kGlacier-frame encode with the
+previous-channel reference properties enabled (`max_properties = 4`)
+varying group size, palettes, sampling, tree mode, predictor set and
+patches, and the smallest codestream wins (measured −8..−10% vs effort
+10 on art images, at many-minutes-per-megapixel encode cost — the
+cjxl-documented "extreme compute"). Restrictions: integer input only
+(no PFM), lossless only (`-d D` clamps to effort 10, like libjxl's
+kTectonicPlate lossy fallback), no animations; `--nb-repeats` is an
+attempt-owned knob at effort 11 and is ignored. Under `--timing`, each
+attempt prints its label and size (`[tectonic] attempt N: ...`).
 
 `--group-order 1` writes the TOC with the center-first section
 permutation (cjxl `--group_order=1`): the Lehmer-coded permutation over the

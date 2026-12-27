@@ -172,6 +172,55 @@ test "png <-> jxl roundtrips with responsive/progressive/patches" {
     try pngJxlPngRoundtrip(alloc, &pb16, .none, .{ .effort = 8 });
 }
 
+test "png -> jxl roundtrip at effort 11 (kTectonicPlate attempts)" {
+    const alloc = std.testing.allocator;
+    // 8-bit RGBA noise and 16-bit RGB noise: the probe pair picks either
+    // the LessPalette or the MorePalette attempt matrix (whichever side
+    // wins on the input), the driver keeps the smallest codestream of
+    // the ~22 attempts, and the winner must decode pixel-exactly like
+    // any other effort. The attempts run at the glacier tier with the
+    // reference-property knob set, so this also exercises reference
+    // properties end to end (gather, split search, tree tokens, the
+    // decoder's reference-channel property computation).
+    var pb = try PixelBuffer.create(alloc, 48, 36, .rgb, true, 8);
+    defer pb.deinit();
+    fillPattern(&pb);
+    var w = BitWriter.init(alloc);
+    defer w.deinit();
+    try encoder.encodeTectonic(alloc, &pb, .{}, &w);
+    w.zeroPadToByte();
+    const cs = try w.takeBytes();
+    defer alloc.free(cs);
+    var icc_out: ?[]u8 = null;
+    defer if (icc_out) |b| alloc.free(b);
+    var ce_out: color_mod.ColorEncoding = .{};
+    var img = try decoder.decode(alloc, cs, .{
+        .icc_out = &icc_out,
+        .color_out = &ce_out,
+    });
+    defer img.deinit();
+    try expectPixelsEqual(&pb, &img.int);
+
+    var pb16 = try PixelBuffer.create(alloc, 40, 30, .rgb, false, 16);
+    defer pb16.deinit();
+    fillPattern(&pb16);
+    var w16 = BitWriter.init(alloc);
+    defer w16.deinit();
+    try encoder.encodeTectonic(alloc, &pb16, .{}, &w16);
+    w16.zeroPadToByte();
+    const cs16 = try w16.takeBytes();
+    defer alloc.free(cs16);
+    var icc16: ?[]u8 = null;
+    defer if (icc16) |b| alloc.free(b);
+    var ce16: color_mod.ColorEncoding = .{};
+    var img16 = try decoder.decode(alloc, cs16, .{
+        .icc_out = &icc16,
+        .color_out = &ce16,
+    });
+    defer img16.deinit();
+    try expectPixelsEqual(&pb16, &img16.int);
+}
+
 // ---------------------------------------------------------------------------
 // Synthetic matrix/TRC ICC profile (chroma + the JXL ICC codec accept it)
 // ---------------------------------------------------------------------------

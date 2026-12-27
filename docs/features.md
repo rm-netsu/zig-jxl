@@ -52,6 +52,22 @@ libjxl (`djxl`), with the per-stream LZ77 distance multipliers
 (`HistogramParams::image_widths`) matching the decoder's
 special-distance table.
 
+**Effort 11 — the kTectonicPlate expert tier** (cjxl `-e 11
+--allow_expert_options`, both directions): the multi-attempt lossless
+driver of libjxl v0.12.0's enc_frame.cc — two palette probes decide the
+LessPalette (24 attempts) or MorePalette (20 attempts) matrix, every
+attempt a complete kGlacier-frame encode varying group size, palettes,
+`nb_repeats`, the NoWP tree mode, the training predictor set and patches,
+the smallest codestream wins. This is the only reachable configuration
+that trains trees over the previous-channel **reference properties**
+(`max_properties = 4`, libjxl's `kNumNonrefProperties + i` ladder); the
+reference-property gather/split/tokenize path and the decoder's
+reference-property evaluation (including the no-edge-cases fast path)
+are exercised end to end. zig-jxl's e11 files decode pixel-exactly under
+`djxl`, and `cjxl -e 11` files decode pixel-exactly under zig-jxl.
+Restrictions: integer input, lossless only, no animations (see
+docs/cli.md).
+
 ## Progressive lossless
 
 **Progressive lossless (multi-pass modular frames, both directions)**:

@@ -55,6 +55,12 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-21 | [patch-search transients](devlog/2026-12-21-patch-search-transients.md) | — search queue and DFS stack packed to 4-byte offsets |
 | 2026-12-27 | [FindBestSplit constant-property fill skip](devlog/2026-12-27-findbestsplit-constant-prop-skip.md) | — skip the fill+sweep when a property is single-valued in the node; −20% fill volume, −11% encode wall, bit-identical output |
 | 2026-12-27 | [precise training reservations + instrumentation](devlog/2026-12-27-precise-training-reservations-instrumentation.md) | — exact column capacity (−14 MiB requested), split sub-phase timers, gather RSS points, big-alloc tracer; the gather-phase peak composition established |
+| 2026-12-27 | [`--profile` sampling CPU profiler](devlog/2026-12-27-profile-flag.md) | — 1 kHz ITIMER_PROF histogram + offline addr2line symbolization |
+| 2026-12-27 | [Windows timing probes](devlog/2026-12-27-timing-portable-windows.md) | — the sys probes hoisted into jxl-bits, Windows implementations |
+| 2026-12-27 | [training-buffer frees](devlog/2026-12-27-training-buffer-frees.md) | — the pixel/diff sub-samples released before the gather peak |
+| 2026-12-27 | [rows derivation without the barrier](devlog/2026-12-27-row-derivation-no-barrier.md) | — split-search rows derived from donor fill tables; the lane barrier gone; training buffers freed before the gather peak |
+| 2026-12-27 | [effort-7 tier round](devlog/2026-12-27-e7-tier-mpv-uint.md) | — default tier takes mpv 256 + kBest hybrid-uint: −0.37% corpus at +7% CPU, RSS flat |
+| 2026-12-27 | [effort 11: kTectonicPlate](devlog/2026-12-27-effort-11-tectonic-plate.md) | — the cjxl `-e 11` expert tier: 2 probes + 24/20 attempt matrices, reference-property trees, NoWP/Zero/Best/Weighted/Select probes; fixes the latent gather references-plane width and the NEC reference-property copy (decoder-side, cjxl-e11 interop); both-direction pixel-exact interop, 206/206 tests |
 
 ## Housekeeping
 

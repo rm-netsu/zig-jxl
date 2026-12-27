@@ -10,11 +10,15 @@ predictor stack) plus hand-written header, container, framing and pipeline
 code; `jxltool` is a thin CLI front-end over the packages.
 
 Current scope: the **modular lossless roundtrip path with encoder-side
-transforms** (the full cjxl effort ladder `--effort 1..10`: channel/global/
+transforms** (the full cjxl effort ladder `--effort 1..10` plus the
+expert `--effort 11` behind `--allow-expert-options`: channel/global/
 group palettes, the local RCT search, the Squeeze transform with `-R 1`,
-and the slower-tier cost-based heuristics — palette reverts, the
+the slower-tier cost-based heuristics — palette reverts, the
 weighted-predictor mode search and wide property sets of kKitten/
-kTortoise/kGlacier), **progressive lossless codestreams** (multi-pass
+kTortoise/kGlacier — and kTectonicPlate, libjxl v0.12.0's multi-attempt
+expert tier: two palette probes pick one of the 24/20-attempt matrices,
+every attempt a kGlacier-frame encode, the smallest codestream wins),
+**progressive lossless codestreams** (multi-pass
 modular frames, both directions), **TOC permutations** (`--group_order=1`,
 both directions), **float samples** (PFM fp32/fp16 HDR input and output),
 **embedded ICC profiles**, **animations** (multi-frame modular codestreams:
@@ -77,7 +81,7 @@ zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
                      # jxl-modular, jxl-headers, jxl-patches — each with
                      # its own `zig build test`; PNG I/O via the zig-png
                      # dependency, pinned in build.zig.zon)
-zig build test       # 205 tests (see docs/validation.md)
+zig build test       # 206 tests (see docs/validation.md)
 zig build -Doptimize=ReleaseFast   # release build (the Debug default is
                      # ~5x slower at identical output)
 ```
@@ -106,8 +110,8 @@ identically — full both-ways interop):
 | encoder | settings | bytes (7 images) | vs `cjxl -d 0 -e 7` |
 |---|---|---|---|
 | cjxl | `-d 0 -e 7` (its lossless default) | 13,683,992 | reference |
-| zig-jxl | `-e 7` (default) | 13,432,397 | **−1.8%** |
-| zig-jxl | `-e 7 --nb-repeats 1` | 13,270,173 | **−3.0%** |
+| **zig-jxl** | **`-e 7` (default)** | **13,329,416** | **−2.6%** |
+| zig-jxl | `-e 7 --nb-repeats 1` | 13,270,173 | −3.0% |
 | cjxl | `-d 0 -e 9` | 13,311,401 | −2.7% |
 | **zig-jxl** | **`-e 9`** | **see benchmarks** | **−4..−6% vs cjxl e9** |
 | cjxl | `-d 0 -e 10` (max) | 12,692,076 | −7.2% |
@@ -127,7 +131,8 @@ is ~+1.2% file size, and `--nb-repeats 1` restores full-pixel training
 ## What works (summary)
 
 - Lossless modular encode + decode, gray/RGB ± alpha, 8/16-bit, up to any
-  size; effort ladder `-e 1..10`; palettes, RCT search, Squeeze, patches.
+  size; effort ladder `-e 1..11` (11 = the cjxl expert tier, behind
+  `--allow-expert-options`); palettes, RCT search, Squeeze, patches.
 - PNG input/output with full color-metadata passthrough (iCCP byte-exact,
   cICP/sRGB/cHRM/gAMA both directions); PNM/PAM/PFM I/O; streaming I/O.
 - Progressive lossless, TOC permutations, animations, float samples

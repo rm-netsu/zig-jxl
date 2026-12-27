@@ -369,6 +369,7 @@ fn encodeCommand(
     var photon_noise_iso: f32 = 0;
     var progressive_dc = false;
     var profile = false;
+    var allow_expert_options = false;
     var progressive_ac: jxl.vardct.lossy.ProgressiveAc = .off;
     var positional: [2][]const u8 = undefined;
     var num_positional: usize = 0;
@@ -395,13 +396,17 @@ fn encodeCommand(
             jxl.codec.memtrace.enabled = true;
         } else if (std.mem.eql(u8, arg, "--profile")) {
             profile = true;
+        } else if (std.mem.eql(u8, arg, "--allow-expert-options")) {
+            // cjxl's expert gate: `-e 11` (libjxl kTectonicPlate, the
+            // multi-attempt lossless tier) needs this flag.
+            allow_expert_options = true;
         } else if (std.mem.eql(u8, arg, "--effort") or
             std.mem.eql(u8, arg, "-e"))
         {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             effort = try std.fmt.parseInt(u32, args[i], 10);
-            if (effort < 1 or effort > 10) return error.InvalidEffort;
+            if (effort < 1 or effort > 11) return error.InvalidEffort;
         } else if (std.mem.eql(u8, arg, "--group-order") or
             std.mem.eql(u8, arg, "--centerfirst"))
         {
@@ -528,6 +533,19 @@ fn encodeCommand(
         }
     }
     if (num_positional != 2) return error.MissingArguments;
+
+    // Expert gate (cjxl `--allow_expert_options`): `-e 11` — libjxl
+    // kTectonicPlate, the multi-attempt lossless tier — is refused
+    // without the flag. Checked after the whole flag pass so the two
+    // flags may come in any order.
+    if (effort == 11 and !allow_expert_options) {
+        try stderr.print(
+            "error: effort 11 needs --allow-expert-options\n",
+            .{},
+        );
+        try stderr.flush();
+        return error.InvalidEffort;
+    }
 
     var icc_bytes: []const u8 = &.{};
     if (icc_path) |path| {
@@ -661,6 +679,13 @@ fn encodeCommand(
 
     if (jxl.pnm.isPfm(input)) {
         // Float input (PFM): fp32 by default, --float16 for binary16.
+        if (encode_opts.effort == 11) {
+            try stderr.print(
+                "error: effort 11 supports integer input only (no PFM)\n",
+                .{},
+            );
+            return error.UnsupportedEffort;
+        }
         const input_len = input.len;
         var fb = try jxl.pnm.readFloat(
             allocator,
@@ -758,8 +783,21 @@ fn encodeIntPixels(
     writer: *jxl.base.BitWriter,
 ) !void {
     if (distance > 0) {
-        // Lossy VarDCT (cjxl `-d D`): the XYB patch subset.
+        // Lossy VarDCT (cjxl `-d D`): the XYB patch subset. libjxl's
+        // kTectonicPlate silently falls back to kGlacier for lossy
+        // input, so `-d D -e 11` encodes like `-d D -e 10`.
+        var lossy_opts = encode_opts;
+        if (lossy_opts.effort > 10) lossy_opts.effort = 10;
         try jxl.codec.encoder.encodeLossy(
+            allocator,
+            pb,
+            lossy_opts,
+            writer,
+        );
+    } else if (encode_opts.effort == 11) {
+        // Effort 11 (cjxl `-e 11 --allow-expert_options`, libjxl
+        // kTectonicPlate): the multi-attempt lossless expert tier.
+        try jxl.codec.encoder.encodeTectonic(
             allocator,
             pb,
             encode_opts,
@@ -1143,6 +1181,9 @@ fn encodeAnimCommand(
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             effort = try std.fmt.parseInt(u32, args[i], 10);
+            // Animations are integer-modular only and stay at efforts
+            // 1..10 (the kTectonicPlate attempt matrix is not ported
+            // for frame sequences).
             if (effort < 1 or effort > 10) return error.InvalidEffort;
         } else if (std.mem.eql(u8, arg, "--group-order") or
             std.mem.eql(u8, arg, "--centerfirst"))
