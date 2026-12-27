@@ -586,3 +586,53 @@ pixel-exactly under the other implementation's tools. The e11 CPU cost
 is the cjxl-documented "extreme compute" and scales with the e10 ladder
 per attempt; peak RSS stays one attempt's (attempts run sequentially,
 each with the encoder's internal lanes).
+
+## Encode performance: the keyed-fill round (bit-identical)
+
+The 2026-12-28 resource round: three bit-exact changes, measured as an
+interleaved A/B (best of 2 per image, ReleaseFast, 2-core VM, CPU =
+user+sys via wait4; "old" = the effort-7 tier round's build):
+
+| image | type | CPU old | CPU new | ΔCPU | peak RSS old | new | bytes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 11a5987e… | photo RGBA | 33.4 s | 27.3 s | −18.3% | 213 MB | 213 MB | identical |
+| 95755fe1… | photo RGBA | 44.4 s | 36.0 s | −18.9% | 269 MB | 253 MB | identical |
+| d985d99c… | art | 15.1 s | 13.1 s | −12.9% | 116 MB | 116 MB | identical |
+| c66d1981… | web art | 1.24 s | 1.19 s | −4.0% | 22 MB | 22 MB | identical |
+| c73843ee… | art | 2.86 s | 2.48 s | −13.5% | 41 MB | 41 MB | identical |
+| 573278cb… | art | 36.6 s | 30.2 s | −17.6% | 264 MB | 264 MB | identical |
+| 845a3c43… | art | 28.4 s | 23.8 s | −16.1% | 220 MB | 220 MB | identical |
+| **total** | | **162.0 s** | **134.1 s** | **−17.2%** | | | **13,329,416 B, unchanged** |
+
+What changed (devlogs: `2026-12-28-keyed-chunk-pipelined-fill.md`,
+`2026-12-28-inplace-rle-lz77.md`, `2026-12-28-u24-dedup-entries.md`):
+
+- **Keyed chunk-pipelined split-search fill** — the FindBestSplit
+  histogram fill (the phase the unfiltered `--profile` histogram and
+  the phase timers attribute ~58% of a default-effort encode to) now
+  materializes the cell keys `p * max_symbols + t` into a ping-pong
+  buffer pair and pipelines the next chunk's key build into the
+  histogram pass of the current one (3.4 → 2.2 ns per sample on the
+  reference fills; the microbenchmark matrix that established the form
+  — including the parity/register-run/prefetch/sorted alternatives and
+  their numbers — is in the devlog). Byte-identical: integer
+  regrouping only. This is the round's CPU win.
+- **In-place RLE materialization** — `ApplyLZ77_RLE`'s accept path
+  compacts the token streams inside their own buffers (an accepted run
+  of ≥ 3 tokens becomes 2, so the write index never passes the read
+  index) instead of allocating a second token block; the hash-chain
+  LZ77 methods keep the adopt form. Removes the
+  whole-token-block transient of every RLE-accepting histogram pass
+  (64 MiB + 15 MiB on the reference photo) and its alloc/copy/free CPU.
+- **u24 dedup-table entries** — the gather-phase dedup table packs its
+  sample ids 3 bytes wide while they fit (widening to u32 in place if
+  an id ever reaches 2^24; the size sequence, which the merge
+  semantics depend on, is untouched). −8 MiB (2^23 slots) to −16 MiB
+  (2^24) of gather-peak RAM — the only corpus-peak RSS mover of the
+  round (the training columns and the stream planes dominate the rest).
+
+Peak RSS is otherwise flat: the keyed fill's 1-2 MB/lane scratch lives
+in the split phase, below the gather peak; on images whose entropy
+stage previously set the process maximum (RLE firing on a large token
+block with a small training set), the in-place form now keeps it under
+the gather peak too.

@@ -61,6 +61,9 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-27 | [rows derivation without the barrier](devlog/2026-12-27-row-derivation-no-barrier.md) | — split-search rows derived from donor fill tables; the lane barrier gone; training buffers freed before the gather peak |
 | 2026-12-27 | [effort-7 tier round](devlog/2026-12-27-e7-tier-mpv-uint.md) | — default tier takes mpv 256 + kBest hybrid-uint: −0.37% corpus at +7% CPU, RSS flat |
 | 2026-12-27 | [effort 11: kTectonicPlate](devlog/2026-12-27-effort-11-tectonic-plate.md) | — the cjxl `-e 11` expert tier: 2 probes + 24/20 attempt matrices, reference-property trees, NoWP/Zero/Best/Weighted/Select probes; fixes the latent gather references-plane width and the NEC reference-property copy (decoder-side, cjxl-e11 interop); both-direction pixel-exact interop, 206/206 tests |
+| 2026-12-28 | [keyed chunk-pipelined fill](devlog/2026-12-28-keyed-chunk-pipelined-fill.md) | — the split-search histogram fill keyed and software-pipelined: −17% encode CPU, bit-identical output, RSS flat |
+| 2026-12-28 | [in-place RLE materialization](devlog/2026-12-28-inplace-rle-lz77.md) | — `ApplyLZ77_RLE` compacts the token streams in place; the whole-token-block entropy transient and its alloc/copy CPU gone; bit-identical |
+| 2026-12-28 | [u24 dedup-table entries](devlog/2026-12-28-u24-dedup-entries.md) | — gather-phase dedup entries packed 3 bytes wide with in-place widening: −8..16 MiB gather-peak RAM, bit-identical |
 
 ## Housekeeping
 
