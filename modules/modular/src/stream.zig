@@ -806,6 +806,18 @@ pub fn trainTree(
     );
     timingStageEnd("train:prequantize", t_quant);
 
+    // The quantization thresholds are fixed now; the raw pixel/diff sample
+    // lists (a 10% sub-sample of every channel, as pixel_type pairs) and
+    // the per-group/channel pixel counts are dead from this point to the
+    // end of trainTree. The gather phase that follows is the process
+    // peak on training-heavy images (planes + training columns + dedup
+    // table coexist there), so freeing these lists now keeps them out of
+    // that peak instead of holding them through the whole split.
+    group_pixel_count.clearAndFree(allocator);
+    channel_pixel_count.clearAndFree(allocator);
+    pixel_samples.clearAndFree(allocator);
+    diff_samples.clearAndFree(allocator);
+
     var total_pixels: usize = 0;
 
     const t_gather = timingStageStart();
