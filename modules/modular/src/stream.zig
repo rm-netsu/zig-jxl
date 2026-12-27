@@ -834,7 +834,7 @@ pub fn trainTree(
     }
     timingStageEnd("train:gather_tree_data", t_gather);
     timingRssPoint("train:gather_end");
-    if (timing) std.debug.print("[timing] train:samples: distinct={d} total={d} columns={d} MiB dedup={d} MiB\n", .{ ts.numDistinctSamples(), ts.numSamples(), ts.storageBytes() / (1024 * 1024), ts.dedup_table.items.len * 4 / (1024 * 1024) });
+    if (timing) std.debug.print("[timing] train:samples: distinct={d} total={d} columns={d} MiB dedup={d} MiB\n", .{ ts.numDistinctSamples(), ts.numSamples(), ts.storageBytes() / (1024 * 1024), ts.dedup_table.items.len / (1024 * 1024) });
 
     var tree = ma.Tree.empty;
     errdefer tree.deinit(allocator);

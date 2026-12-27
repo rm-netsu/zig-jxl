@@ -270,10 +270,70 @@ pub const TreeSamples = struct {
     static_property_mapping: [kNumStaticProperties]std.ArrayList(u16) = .{ .empty, .empty },
     property_mapping: std.ArrayList(std.ArrayList(u8)) = .empty,
     num_samples: usize = 0,
-    dedup_table: std.ArrayList(u32) = .empty,
+    /// Dedup table bytes: `n_entries * dedupEntryWidth()` little-endian
+    /// entries (u24 while distinct-sample ids stay below 2^24 — a quarter
+    /// off the power-of-two-sized u32 block at the gather-phase peak —
+    /// widened in place to u32 when an id would not fit; see
+    /// `dedupMaybeWiden`). `0xFF` fill marks an unused slot in both
+    /// widths.
+    dedup_table: std.ArrayList(u8) = .empty,
+    dedup_wide: bool = false,
 
     pub const kPropertyRange: i32 = 511;
-    pub const kDedupEntryUnused: u32 = std.math.maxInt(u32);
+    pub const kDedupEntryUnused24: u32 = 0xFFFFFF;
+    pub const kDedupEntryUnused32: u32 = std.math.maxInt(u32);
+
+    inline fn dedupEntryWidth(self: *const TreeSamples) usize {
+        return if (self.dedup_wide) 4 else 3;
+    }
+
+    inline fn dedupNumEntries(self: *const TreeSamples) usize {
+        return self.dedup_table.items.len / self.dedupEntryWidth();
+    }
+
+    inline fn dedupUnused(self: *const TreeSamples) u32 {
+        return if (self.dedup_wide) kDedupEntryUnused32 else kDedupEntryUnused24;
+    }
+
+    inline fn dedupEntryAt(self: *const TreeSamples, pos: usize) u32 {
+        const t = self.dedup_table.items;
+        if (self.dedup_wide) {
+            return std.mem.readInt(u32, t[pos * 4 ..][0..4], .little);
+        }
+        return @as(u32, std.mem.readInt(u24, t[pos * 3 ..][0..3], .little));
+    }
+
+    inline fn dedupSetEntry(self: *TreeSamples, pos: usize, v: u32) void {
+        const t = self.dedup_table.items;
+        if (self.dedup_wide) {
+            std.mem.writeInt(u32, t[pos * 4 ..][0..4], v, .little);
+        } else {
+            std.mem.writeInt(u24, t[pos * 3 ..][0..3], @intCast(v), .little);
+        }
+    }
+
+    /// An incoming distinct-sample id reached the end of the u24 range:
+    /// re-encode every entry at width 4. The table size, the hash
+    /// positions, every stored id and every unused slot are preserved —
+    /// only the entry representation widens — so the merge semantics
+    /// (and the tree, and the bitstream) are identical. The 2^24-id region
+    /// needs images well past 16.7M distinct training samples, so this
+    /// stays cold for every realistic input.
+    fn dedupMaybeWiden(self: *TreeSamples, next_id: usize) !void {
+        if (self.dedup_wide or next_id < kDedupEntryUnused24) return;
+        const gpa = self.gpa;
+        const n = self.dedupNumEntries();
+        var wide: std.ArrayList(u8) = .empty;
+        try wide.resize(gpa, n * 4);
+        for (0..n) |pos| {
+            const v24: u32 = @as(u32, std.mem.readInt(u24, self.dedup_table.items[pos * 3 ..][0..3], .little));
+            const v: u32 = if (v24 == kDedupEntryUnused24) kDedupEntryUnused32 else v24;
+            std.mem.writeInt(u32, wide.items[pos * 4 ..][0..4], v, .little);
+        }
+        self.dedup_table.deinit(gpa);
+        self.dedup_table = wide;
+        self.dedup_wide = true;
+    }
 
     pub fn init(gpa: Allocator) TreeSamples {
         return .{ .gpa = gpa };
@@ -454,9 +514,9 @@ pub const TreeSamples = struct {
     fn initTable(self: *TreeSamples, log_size: usize) !void {
         const gpa = self.gpa;
         const size = @as(usize, 1) << @intCast(log_size);
-        if (self.dedup_table.items.len == size) return;
-        try self.dedup_table.resize(gpa, size);
-        @memset(self.dedup_table.items, kDedupEntryUnused);
+        if (self.dedupNumEntries() == size) return;
+        try self.dedup_table.resize(gpa, size * self.dedupEntryWidth());
+        @memset(self.dedup_table.items, 0xFF); // unused in both entry widths
         for (0..self.numDistinctSamples()) |i| {
             if (self.sample_counts.items[i] != std.math.maxInt(u16)) {
                 self.addToTable(i);
@@ -468,21 +528,21 @@ pub const TreeSamples = struct {
     fn addToTableAndMerge(self: *TreeSamples, a: usize) bool {
         const pos1 = self.hash1(a);
         const pos2 = self.hash2(a);
-        if (self.dedup_table.items[pos1] != kDedupEntryUnused and
-            self.isSameSample(a, self.dedup_table.items[pos1]))
+        if (self.dedupEntryAt(pos1) != self.dedupUnused() and
+            self.isSameSample(a, self.dedupEntryAt(pos1)))
         {
-            self.sample_counts.items[self.dedup_table.items[pos1]] += 1;
-            if (self.sample_counts.items[self.dedup_table.items[pos1]] == std.math.maxInt(u16)) {
-                self.dedup_table.items[pos1] = kDedupEntryUnused;
+            self.sample_counts.items[self.dedupEntryAt(pos1)] += 1;
+            if (self.sample_counts.items[self.dedupEntryAt(pos1)] == std.math.maxInt(u16)) {
+                self.dedupSetEntry(pos1, self.dedupUnused());
             }
             return true;
         }
-        if (self.dedup_table.items[pos2] != kDedupEntryUnused and
-            self.isSameSample(a, self.dedup_table.items[pos2]))
+        if (self.dedupEntryAt(pos2) != self.dedupUnused() and
+            self.isSameSample(a, self.dedupEntryAt(pos2)))
         {
-            self.sample_counts.items[self.dedup_table.items[pos2]] += 1;
-            if (self.sample_counts.items[self.dedup_table.items[pos2]] == std.math.maxInt(u16)) {
-                self.dedup_table.items[pos2] = kDedupEntryUnused;
+            self.sample_counts.items[self.dedupEntryAt(pos2)] += 1;
+            if (self.sample_counts.items[self.dedupEntryAt(pos2)] == std.math.maxInt(u16)) {
+                self.dedupSetEntry(pos2, self.dedupUnused());
             }
             return true;
         }
@@ -493,10 +553,10 @@ pub const TreeSamples = struct {
     fn addToTable(self: *TreeSamples, a: usize) void {
         const pos1 = self.hash1(a);
         const pos2 = self.hash2(a);
-        if (self.dedup_table.items[pos1] == kDedupEntryUnused) {
-            self.dedup_table.items[pos1] = @intCast(a);
-        } else if (self.dedup_table.items[pos2] == kDedupEntryUnused) {
-            self.dedup_table.items[pos2] = @intCast(a);
+        if (self.dedupEntryAt(pos1) == self.dedupUnused()) {
+            self.dedupSetEntry(pos1, @intCast(a));
+        } else if (self.dedupEntryAt(pos2) == self.dedupUnused()) {
+            self.dedupSetEntry(pos2, @intCast(a));
         }
     }
 
@@ -545,7 +605,7 @@ pub const TreeSamples = struct {
         for (self.props.items) |p| {
             h = h *% constant +% p.items[a];
         }
-        return @intCast((h >> 16) & (self.dedup_table.items.len - 1));
+        return @intCast((h >> 16) & (self.dedupNumEntries() - 1));
     }
 
     /// Port of `Hash2`.
@@ -563,7 +623,7 @@ pub const TreeSamples = struct {
             h = h *% constant ^ tok;
             h = h *% constant ^ kNbitsOfToken[tok];
         }
-        return @intCast((h >> 16) & (self.dedup_table.items.len - 1));
+        return @intCast((h >> 16) & (self.dedupNumEntries() - 1));
     }
 
     fn isSameSample(self: *const TreeSamples, a: usize, b: usize) bool {
@@ -644,8 +704,7 @@ pub const TreeSamples = struct {
         // order of the original per-list hash1/hash2 (the residual
         // nbits-fold uses the token-derived table value, which the assert
         // above pins to `encode().nbits`).
-        const table = self.dedup_table.items;
-        const mask: u64 = table.len - 1;
+        const mask: u64 = self.dedupNumEntries() - 1;
         const c1: u64 = 0x1e35a7bd;
         const c2: u64 = 0x1e35a7bd1e35a7bd;
         var h1: u64 = c1;
@@ -665,34 +724,45 @@ pub const TreeSamples = struct {
         const pos1: usize = @intCast((h1 >> 16) & mask);
         const pos2: usize = @intCast((h2 >> 16) & mask);
 
-        const entry1 = table[pos1];
-        if (entry1 != kDedupEntryUnused and
+        // The unused sentinel of the CURRENT entry width — captured once
+        // because `dedupMaybeWiden` below may flip the width between the
+        // reads and the insert, and the insert decision must use the same
+        // representation the entries were read in (the widen re-encodes
+        // stored values, never the locals).
+        const unused_now = self.dedupUnused();
+        const entry1 = self.dedupEntryAt(pos1);
+        if (entry1 != unused_now and
             self.isSameSampleBuf(tok_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry1))
         {
             self.sample_counts.items[entry1] += 1;
             if (self.sample_counts.items[entry1] == std.math.maxInt(u16)) {
-                table[pos1] = kDedupEntryUnused;
+                self.dedupSetEntry(pos1, self.dedupUnused());
             }
             self.num_samples += 1;
             return;
         }
-        const entry2 = table[pos2];
-        if (entry2 != kDedupEntryUnused and
+        const entry2 = self.dedupEntryAt(pos2);
+        if (entry2 != unused_now and
             self.isSameSampleBuf(tok_buf[0..n_preds], sprops_buf[0..n_static], nprops_buf[0..n_nonstatic], entry2))
         {
             self.sample_counts.items[entry2] += 1;
             if (self.sample_counts.items[entry2] == std.math.maxInt(u16)) {
-                table[pos2] = kDedupEntryUnused;
+                self.dedupSetEntry(pos2, self.dedupUnused());
             }
             self.num_samples += 1;
             return;
         }
 
-        // New distinct sample: place it in the table, then append.
-        if (entry1 == kDedupEntryUnused) {
-            table[pos1] = @intCast(self.sample_counts.items.len);
-        } else if (entry2 == kDedupEntryUnused) {
-            table[pos2] = @intCast(self.sample_counts.items.len);
+        // New distinct sample: widen the entry width first if the new id
+        // would not fit the narrow form (the table reallocs — positions,
+        // ids and unused slots are preserved; see `dedupMaybeWiden`) —
+        // then place it and append.
+        const new_id = self.sample_counts.items.len;
+        try self.dedupMaybeWiden(new_id);
+        if (entry1 == unused_now) {
+            self.dedupSetEntry(pos1, @intCast(new_id));
+        } else if (entry2 == unused_now) {
+            self.dedupSetEntry(pos2, @intCast(new_id));
         }
         for (0..n_preds) |i| {
             try self.residuals.items[i].append(gpa, tok_buf[i]);
