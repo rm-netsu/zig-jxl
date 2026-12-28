@@ -1326,8 +1326,20 @@ inline fn rowExtraBits(row: []const i32, max_symbols: usize) usize {
 
 /// Optional split-phase statistics (printed when `timing` is on): node count
 /// and the sweep-loop volume of FindBestSplit, the dominant cost of a
-/// learned-tree encode.
+/// learned-tree encode. The whole block folds away at comptime when the
+/// build-time switch is off (bits.sys.instrumentation — see the
+/// master-switch doc there).
 pub var timing: bool = false;
+
+/// The runtime `--timing` switch ANDed with the build-time master switch:
+/// comptime false in non-instrumented builds, so the `if (timingOn())`
+/// sites below (stat counters, sub-phase timers, the lane-choice branch)
+/// fold away entirely instead of compiling to a never-taken check.
+inline fn timingOn() bool {
+    if (!sys.instrumentation) return false;
+    return timing;
+}
+
 var stat_nodes: usize = 0;
 var stat_sweep_steps: usize = 0;
 var stat_estimate_calls: usize = 0;
@@ -1351,8 +1363,10 @@ var stat_splitpart_ns: u64 = 0;
 
 // Fill-call tracing (active with `--timing`): time/iteration distribution
 // over the touched `count_increase` footprint, to attribute the scatter
-// cost to cache levels instead of guessing.
+// cost to cache levels instead of guessing. Comptime-off with the build
+// switch, like every probe here.
 fn traceOn() bool {
+    if (!sys.instrumentation) return false;
     return timing;
 }
 
@@ -1389,6 +1403,7 @@ fn dumpFillCall(
     rtoks: []const []const u8,
     counts_col: []const u16,
 ) void {
+    if (!sys.instrumentation) return; // the dump is a dev aid, never in lean builds
     if (builtin.os.tag != .linux) return; // the dump is a Linux-only dev aid
     if (!dump_pending or n < 1_000_000) return;
     dump_pending = false;
@@ -1434,6 +1449,7 @@ fn recordFillCall(
     max_symbols: usize,
     elapsed_ns: u64,
 ) void {
+    if (!sys.instrumentation) return;
     const touched = rows_used * max_symbols * 4;
     const b = fillBucketOf(touched);
     fill_buckets[b].calls += 1;
@@ -1449,7 +1465,8 @@ fn monoNs() u64 {
 }
 
 fn printSplitStats() void {
-    if (!timing) return;
+    if (!sys.instrumentation) return;
+    if (!timingOn()) return;
     const ms = struct {
         fn f(ns: u64) u64 {
             return ns / std.time.ns_per_ms;
@@ -1588,7 +1605,7 @@ fn propFillSweep(
     var last_used: usize = 0;
 
     var hist_t0: u64 = 0;
-    if (timing) hist_t0 = monoNs();
+    if (timingOn()) hist_t0 = monoNs();
     if (prop < tree_samples.numStaticProps()) {
         const prop_vals = tree_samples.static_props[prop].items;
         for (prop_vals[begin..end]) |p| {
@@ -1605,7 +1622,7 @@ fn propFillSweep(
             first_used = @min(first_used, p);
         }
     }
-    if (timing) stat_hist_ns += monoNs() - hist_t0;
+    if (timingOn()) stat_hist_ns += monoNs() - hist_t0;
 
     // Constant-property fast exit: when every sample of the node carries
     // the same property value (first_used == last_used), the sweep loop
@@ -1624,7 +1641,7 @@ fn propFillSweep(
         // earlier node's pass on the same property scratch.
         s.first_used = first_used;
         s.last_used = last_used;
-        if (timing) stat_skipped_fill_iters += (end - begin) * num_predictors;
+        if (timingOn()) stat_skipped_fill_iters += (end - begin) * num_predictors;
         return;
     }
 
@@ -1673,12 +1690,12 @@ fn propFillSweep(
     // otherwise the plain scatter. `--timing` keeps the plain form so the
     // per-phase profile and the fill trace keep their granularity.
     for (0..num_predictors) |pred| {
-        if (timing) stat_fill_iters += end - begin;
+        if (timingOn()) stat_fill_iters += end - begin;
         var fill_t0: u64 = 0;
         var sweep_t0: u64 = 0;
-        if (timing) fill_t0 = monoNs();
+        if (timingOn()) fill_t0 = monoNs();
         var keyed_filled = false;
-        if (!timing) {
+        if (!timingOn()) {
             if (keys) |ks| {
                 if (prop_size * max_symbols <= @as(usize, std.math.maxInt(u16)) + 1 and ks.k16_a.len > 0) {
                     if (prop < tree_samples.numStaticProps()) {
@@ -1707,7 +1724,7 @@ fn propFillSweep(
                 collectExtraBitsIncreaseNonStatic(sample_counts, tree_samples.props.items[prop_idx].items, rtoks[pred], s.count_increase, begin, end, max_symbols);
             }
         }
-        if (timing) {
+        if (timingOn()) {
             stat_fill_ns += monoNs() - fill_t0;
             sweep_t0 = monoNs();
             if (traceOn()) recordFillCall(end - begin, prop_size, last_used - first_used + 1, max_symbols, monoNs() - fill_t0);
@@ -1775,7 +1792,7 @@ fn propFillSweep(
                 s.counts_below[sym] += row[sym];
                 row[sym] = 0;
             }
-            if (timing) {
+            if (timingOn()) {
                 stat_sweep_steps += 1;
                 stat_estimate_calls += 2;
                 stat_symbol_steps += 2 * max_symbols;
@@ -1809,7 +1826,7 @@ fn propFillSweep(
                 s.costs_l[i - first_used].pred = tree_samples.predictorFromIndex(pred);
             }
         }
-        if (timing) stat_sweep_ns += monoNs() - sweep_t0;
+        if (timingOn()) stat_sweep_ns += monoNs() - sweep_t0;
     }
     // Cleanup for last_used (the row the fill wrote but the sweep never
     // consumed).
@@ -1967,7 +1984,7 @@ pub fn findBestSplit(
     const kMaxSplitLanes: usize = 4;
     const cpu_hint: usize = std.Thread.getCpuCount() catch 1;
     const n_lanes: usize = @min(@min(num_properties, @max(1, cpu_hint)), kMaxSplitLanes);
-    const lanes_possible = !timing and num_properties >= 2 and n_lanes >= 2;
+    const lanes_possible = !timingOn() and num_properties >= 2 and n_lanes >= 2;
 
     // Per-lane private row buffers (the row source of a lane's sweeps —
     // see RowPlan; the derivation/scatter writes [0, max_symbols) of each
@@ -2025,7 +2042,7 @@ pub fn findBestSplit(
     }
 
     while (nodes.items.len > 0) {
-        if (timing) stat_nodes += 1;
+        if (timingOn()) stat_nodes += 1;
         const node_info = nodes.pop().?;
         const pos = node_info.pos;
         const begin = node_info.begin;
@@ -2065,7 +2082,7 @@ pub fn findBestSplit(
         // scatter.
         @memset(counts_root[0 .. counts_stride * num_predictors], 0);
         var maxscan_t0: u64 = 0;
-        if (timing) maxscan_t0 = monoNs();
+        if (timingOn()) maxscan_t0 = monoNs();
         var max_symbols: usize = 0;
         for (0..num_predictors) |pred| {
             const rtok = tree_samples.rTokens(pred);
@@ -2076,21 +2093,21 @@ pub fn findBestSplit(
             }
             if (m > max_symbols) max_symbols = m;
         }
-        if (timing) stat_maxscan_ns += monoNs() - maxscan_t0;
+        if (timingOn()) stat_maxscan_ns += monoNs() - maxscan_t0;
         const node_pred_index = tree_samples.predictorIndex(tree.items[pos].predictor);
         {
             var row_t0: u64 = 0;
-            if (timing) row_t0 = monoNs();
+            if (timingOn()) row_t0 = monoNs();
             const rtok = tree_samples.rTokens(node_pred_index);
             const row_base = node_pred_index * counts_stride;
             for (rtok[begin..end], begin..end) |t, i| {
                 counts_root[row_base + t] += sample_counts[i];
             }
             tot_extra_buf.items[node_pred_index] = rowExtraBits(counts_root[node_pred_index * counts_stride ..], max_symbols);
-            if (timing) stat_rows_ns += monoNs() - row_t0;
+            if (timingOn()) stat_rows_ns += monoNs() - row_t0;
         }
         const counts: []i32 = counts_root;
-        if (timing) stat_sample_passes += (end - begin) * num_predictors;
+        if (timingOn()) stat_sample_passes += (end - begin) * num_predictors;
         // Per-predictor token columns, hoisted once per node.
         var rtoks: [options.kNumModularEncoderPredictors][]const u8 = undefined;
         for (0..num_predictors) |pred| rtoks[pred] = tree_samples.rTokens(pred);
@@ -2207,7 +2224,7 @@ pub fn findBestSplit(
                 // Sequential: the remaining histogram rows, then the
                 // property passes (the original single-thread form).
                 var rows_t0: u64 = 0;
-                if (timing) rows_t0 = monoNs();
+                if (timingOn()) rows_t0 = monoNs();
                 for (0..num_predictors) |pred| {
                     if (pred == node_pred_index) continue;
                     const rtok = tree_samples.rTokens(pred);
@@ -2217,7 +2234,7 @@ pub fn findBestSplit(
                     }
                     tot_extra_bits[pred] = rowExtraBits(counts_root[pred * counts_stride ..], max_symbols);
                 }
-                if (timing) stat_rows_ns += monoNs() - rows_t0;
+                if (timingOn()) stat_rows_ns += monoNs() - rows_t0;
                 for (0..num_properties) |prop| {
                     propFillSweep(tree_samples, &rtoks, counts, counts_stride, tot_extra_bits, sample_counts, begin, end, max_symbols, num_predictors, tree.items[pos].predictor, change_pred_penalty, prop, &scratch[prop], null, &lane_keys[0]);
                 }
@@ -2229,7 +2246,7 @@ pub fn findBestSplit(
             // original interleaved loop's exactly (the a+b phases are pure
             // per-property and never read the best-split state).
             var fold_t0: u64 = 0;
-            if (timing) fold_t0 = monoNs();
+            if (timingOn()) fold_t0 = monoNs();
             for (0..num_properties) |prop| {
                 const s = &scratch[prop];
                 if (s.first_used >= s.last_used) continue;
@@ -2264,7 +2281,7 @@ pub fn findBestSplit(
             }
 
             // Try to avoid introducing WP.
-            if (timing) stat_fold_ns += monoNs() - fold_t0;
+            if (timingOn()) stat_fold_ns += monoNs() - fold_t0;
             if (best_split_nowp.cost() + threshold < base_bits and
                 best_split_nowp.cost() <= fast_decode_multiplier * best.cost())
             {
@@ -2284,7 +2301,7 @@ pub fn findBestSplit(
 
         if (best.cost() + threshold < base_bits) {
             var sp_t0: u64 = 0;
-            if (timing) sp_t0 = monoNs();
+            if (timingOn()) sp_t0 = monoNs();
             const p = tree_samples.propertyFromIndex(best.prop);
             const dequant = tree_samples.unquantizeProperty(best.prop, best.val);
             // Split the node and continue with the children.
@@ -2307,7 +2324,7 @@ pub fn findBestSplit(
             }
             // lchild: [best->pos, end), values > splitval.
             try nodes.append(gpa, .{ .pos = tree.items[pos].lchild, .begin = best.pos, .end = end, .static_prop_range = new_sp_range });
-            if (timing) stat_splitpart_ns += monoNs() - sp_t0;
+            if (timingOn()) stat_splitpart_ns += monoNs() - sp_t0;
         }
     }
 }

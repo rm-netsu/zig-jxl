@@ -14,6 +14,9 @@
 //!                      pure math the field coders also need)
 //!   sys.zig          - cross-platform system queries for the --timing
 //!                      instrumentation (monotonic clock, RSS probes, log)
+//!                      plus the build-time instrumentation master switch
+//!                      (`sys.instrumentation`, the root-declaration
+//!                      lookup every jxl-* package reads)
 
 const std = @import("std");
 

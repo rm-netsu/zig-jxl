@@ -1415,6 +1415,8 @@ pub fn encodeHistograms(allocator: std.mem.Allocator, codes: *const EntropyEncod
 // ---------------------------------------------------------------------------
 // Sub-stage timing, enabled by the CLI `--timing` flag via the codec
 // layer (the module cannot import it). Development aid; off by default.
+// All probes fold away at comptime when the build-time switch is off
+// (bits.sys.instrumentation — see the master-switch doc there).
 // ---------------------------------------------------------------------------
 pub var timing: bool = false;
 
@@ -1423,17 +1425,20 @@ fn timingNowNs() u64 {
 }
 
 fn timingStageStart() ?u64 {
+    if (!sys.instrumentation) return null;
     if (!timing) return null;
     return timingNowNs();
 }
 
 fn timingStageEnd(name: []const u8, t0: ?u64) void {
+    if (!sys.instrumentation) return;
     if (t0 == null) return;
     const dt_ms = (timingNowNs() - t0.?) / std.time.ns_per_ms;
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
 }
 
 fn rssProbe(name: []const u8) void {
+    if (!sys.instrumentation) return;
     if (!timing) return;
     const kib = sys.peakRssBytes() / 1024;
     if (kib > 0) {

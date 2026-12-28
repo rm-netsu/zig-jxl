@@ -64,6 +64,7 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-28 | [keyed chunk-pipelined fill](devlog/2026-12-28-keyed-chunk-pipelined-fill.md) | — the split-search histogram fill keyed and software-pipelined: −17% encode CPU, bit-identical output, RSS flat |
 | 2026-12-28 | [in-place RLE materialization](devlog/2026-12-28-inplace-rle-lz77.md) | — `ApplyLZ77_RLE` compacts the token streams in place; the whole-token-block entropy transient and its alloc/copy CPU gone; bit-identical |
 | 2026-12-28 | [u24 dedup-table entries](devlog/2026-12-28-u24-dedup-entries.md) | — gather-phase dedup entries packed 3 bytes wide with in-place widening: −8..16 MiB gather-peak RAM, bit-identical |
+| 2026-12-28 | [instrumentation build switch](devlog/2026-12-28-instrumentation-build-switch.md) | — `-Dinstrumentation=false` compiles the `--timing`/`--profile`/memtrace family out (comptime-folded probes, no clocks/logs/strings/counting allocator, flags rejected; byte-identical codestreams); root-decl switch for library consumers; fixes the default Windows build broken by the profiler round |
 
 ## Housekeeping
 

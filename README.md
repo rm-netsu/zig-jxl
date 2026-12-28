@@ -84,6 +84,11 @@ zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
 zig build test       # 206 tests (see docs/validation.md)
 zig build -Doptimize=ReleaseFast   # release build (the Debug default is
                      # ~5x slower at identical output)
+zig build -Dinstrumentation=false  # compile the debug instrumentation
+                     # family (--timing/--profile, memtrace) out: no
+                     # clocks, no log files, no counting allocator; the
+                     # codestreams are byte-identical (see
+                     # devlog/2026-12-28-instrumentation-build-switch.md)
 ```
 
 ## Quick start

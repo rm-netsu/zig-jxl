@@ -712,6 +712,8 @@ pub fn encodeStreamTokens(
 
 /// Sub-stage timing, enabled by the CLI `--timing` flag via the codec
 /// layer (the module cannot import it). Development aid; off by default.
+/// Every probe folds away at comptime when the build-time switch is off
+/// (bits.sys.instrumentation — see the master-switch doc there).
 pub var timing: bool = false;
 
 fn timingNowNs() u64 {
@@ -719,11 +721,13 @@ fn timingNowNs() u64 {
 }
 
 fn timingStageStart() ?u64 {
+    if (!sys.instrumentation) return null;
     if (!timing) return null;
     return timingNowNs();
 }
 
 fn timingStageEnd(name: []const u8, t0: ?u64) void {
+    if (!sys.instrumentation) return;
     if (t0 == null) return;
     const dt_ms = (timingNowNs() - t0.?) / std.time.ns_per_ms;
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
@@ -737,8 +741,17 @@ fn timingCurrentRssMiB() usize {
 }
 
 fn timingRssPoint(name: []const u8) void {
+    if (!sys.instrumentation) return;
     if (!timing) return;
     std.debug.print("[timing] rss at {s}: {d} MiB\n", .{ name, timingCurrentRssMiB() });
+}
+
+/// The runtime `--timing` switch ANDed with the build-time master
+/// switch: comptime false in non-instrumented builds, so the guarded
+/// sites (below) fold away entirely.
+inline fn timingOn() bool {
+    if (!sys.instrumentation) return false;
+    return timing;
 }
 
 
@@ -834,7 +847,7 @@ pub fn trainTree(
     }
     timingStageEnd("train:gather_tree_data", t_gather);
     timingRssPoint("train:gather_end");
-    if (timing) std.debug.print("[timing] train:samples: distinct={d} total={d} columns={d} MiB dedup={d} MiB\n", .{ ts.numDistinctSamples(), ts.numSamples(), ts.storageBytes() / (1024 * 1024), ts.dedup_table.items.len / (1024 * 1024) });
+    if (timingOn()) std.debug.print("[timing] train:samples: distinct={d} total={d} columns={d} MiB dedup={d} MiB\n", .{ ts.numDistinctSamples(), ts.numSamples(), ts.storageBytes() / (1024 * 1024), ts.dedup_table.items.len / (1024 * 1024) });
 
     var tree = ma.Tree.empty;
     errdefer tree.deinit(allocator);
@@ -851,7 +864,7 @@ pub fn trainTree(
         @as(f32, @floatFromInt(ts.numSamples())) / @as(f32, @floatFromInt(total_pixels));
     const required_cost: f32 = pixel_fraction * 0.9 + 0.1;
     ts.allSamplesDone();
-    ma_encode.timing = timing;
+    if (sys.instrumentation) ma_encode.timing = timing;
     const t_split = timingStageStart();
     try ma_encode.computeBestTree(
         allocator,

@@ -7,6 +7,22 @@
 const std = @import("std");
 const jxl = @import("jxl");
 
+/// The sampling profiler reads the Linux x86_64 sigframe's ucontext
+/// directly and drives ITIMER_PROF, so it exists on Linux only.
+const profile_supported = @import("builtin").os.tag == .linux;
+
+// Root declaration consumed by every jxl-* package through the
+// `@import("root")` master-switch lookup in bits.sys: this file is the
+// root of the CLI compilation, so the `-Dinstrumentation` build option
+// (build.zig) decides for the whole module graph whether the debug
+// instrumentation family (--timing stage clocks, RSS/memtrace reports,
+// --profile sampler) exists at all. Absent from a consumer's root, the
+// family defaults to enabled.
+pub const jxl_instrumentation = @import("jxl_build_options").instrumentation;
+
+/// Local spelling of the switch above (comptime constant).
+const instrumentation = jxl_instrumentation;
+
 // ---------------------------------------------------------------------------
 // --profile: sampling CPU profiler (SIGPROF / ITIMER_PROF, 1 kHz)
 //
@@ -15,6 +31,8 @@ const jxl = @import("jxl");
 // be symbolized offline (sort | uniq -c | addr2line). The Linux x86_64
 // sigframe's ucontext layout is stable ABI; gregs[REG_RIP=16] sits at byte
 // offset 40 + 16*8 = 168 of the context pointer.
+// Every method below is a comptime no-op when instrumentation is compiled
+// out (the flag itself is rejected by the arg parser in that case).
 // ---------------------------------------------------------------------------
 var prof_samples: []u64 = &.{};
 var prof_next: usize = 0;
@@ -56,6 +74,7 @@ const Profiler = struct {
     enabled: bool = false,
 
     fn start(self: *Profiler, allocator: std.mem.Allocator) !void {
+        if (!instrumentation or !profile_supported) return; // comptime no-op otherwise
         if (self.enabled) return;
         prof_samples = try allocator.alloc(u64, 1 << 20);
         var act = std.posix.Sigaction{
@@ -71,6 +90,7 @@ const Profiler = struct {
     /// Stops the timer and writes "count address" lines, most frequent
     /// first, to stderr for post-hoc symbolization.
     fn stop(self: *Profiler, allocator: std.mem.Allocator, stderr: *std.Io.Writer) !void {
+        if (!instrumentation or !profile_supported) return; // comptime no-op otherwise
         if (!self.enabled) return;
         self.enabled = false;
         setItimer(2, .{});
@@ -96,9 +116,15 @@ const Profiler = struct {
 pub fn main(init: std.process.Init) !void {
     // Counting-allocator wrapper: powers the `--timing` live-set reports
     // (see codec/memtrace.zig); the counter itself is always mounted so
-    // the reports can be toggled at run time by the CLI flag.
-    var mem_counter = jxl.codec.memtrace.Counter{ .child = init.gpa };
-    const allocator = mem_counter.allocator();
+    // the reports can be toggled at run time by the CLI flag. In a
+    // non-instrumented build the wrapper is not mounted at all — every
+    // allocation goes straight to the backing allocator with zero
+    // counting overhead.
+    var mem_counter: jxl.codec.memtrace.Counter = undefined;
+    const allocator = if (instrumentation) blk: {
+        mem_counter = .{ .child = init.gpa };
+        break :blk mem_counter.allocator();
+    } else init.gpa;
     const io = init.io;
 
     var args_iter = try std.process.Args.Iterator.initAllocator(
@@ -330,7 +356,9 @@ fn jpegUntranscodeCommand(
 /// Under `--timing`, reports the process peak RSS right after the encode
 /// (before the output file write adds its own buffers): one line per
 /// encode, so resource profiling needs no external time(1) harness.
+/// Comptime no-op in non-instrumented builds.
 fn printPeakRss(stderr: *std.Io.Writer) void {
+    if (!instrumentation) return;
     if (!jxl.codec.encoder.timing) return;
     const kib = jxl.codec.encoder.peakRssKib();
     if (kib == 0) return;
@@ -392,9 +420,25 @@ fn encodeCommand(
             if (!(v >= 0 and v <= 1)) return error.InvalidNbRepeats;
             nb_repeats = v;
         } else if (std.mem.eql(u8, arg, "--timing")) {
+            if (!instrumentation) {
+                try stderr.print(
+                    "error: this build has the debug instrumentation compiled out (build with -Dinstrumentation=true for --timing)\n",
+                    .{},
+                );
+                try stderr.flush();
+                return error.InstrumentationCompiledOut;
+            }
             jxl.codec.encoder.timing = true;
             jxl.codec.memtrace.enabled = true;
         } else if (std.mem.eql(u8, arg, "--profile")) {
+            if (!instrumentation or !profile_supported) {
+                try stderr.print(
+                    "error: no sampling profiler in this build (Linux-only dev aid; build Linux with -Dinstrumentation=true for --profile)\n",
+                    .{},
+                );
+                try stderr.flush();
+                return error.InstrumentationCompiledOut;
+            }
             profile = true;
         } else if (std.mem.eql(u8, arg, "--allow-expert-options")) {
             // cjxl's expert gate: `-e 11` (libjxl kTectonicPlate, the

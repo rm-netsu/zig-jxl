@@ -70,3 +70,21 @@ const v = bits.fields.U32Coder.read(bits.fields.U32Enc.init(...), &br);
 | `bit_io.BitWriter` | `jxl::BitWriter` (`enc_bit_writer.h`) |
 | `fields.U32Coder` / `Bundle` | `U32Coder` / `Bundle` (`fields.h`) |
 | `hybrid_uint.HybridUintConfig` | `HybridUintConfig` (`dec_ans.h`) |
+
+## Instrumentation master switch
+
+`sys.instrumentation` is the build-time switch for the debug
+instrumentation family carried across the jxl packages (`--timing`
+stage clocks, RSS points, memtrace, the fill tracer). It is read
+through `@import("root")` — the same convention `std.Options` uses —
+so the root of the *final compilation* decides for the whole module
+graph:
+
+- absent (the default): instrumentation enabled;
+- `pub const jxl_instrumentation = false;` declared in the consuming
+  root: every probe site folds away at comptime (the probe bodies are
+  not even analyzed — no clocks, no syscalls, no log strings).
+
+The repo's own CLI/tests wire it to `-Dinstrumentation` (see the root
+`build.zig`); downstream users only need the root declaration, no
+build plumbing.

@@ -4,6 +4,28 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Build-time master switch of the debug-instrumentation family (the
+    // `--timing` stage clocks and RSS points, the memtrace live-set
+    // reports and big-alloc tracer, the `--profile` sampling profiler,
+    // the fill tracer). Default: enabled — the historical behavior, and
+    // the CLI flags keep working. With `-Dinstrumentation=false` every
+    // probe site folds away at comptime (see modules/bits/src/sys.zig:
+    // the root-declaration lookup), the CLI rejects `--timing`/
+    // `--profile` with a clear error, and the counting allocator is not
+    // mounted: no clocks, no /tmp log files, no strings, no per-alloc
+    // counting overhead. The produced codestreams are byte-identical.
+    const instrumentation = b.option(
+        bool,
+        "instrumentation",
+        "compile the debug instrumentation family (--timing/--profile, memtrace) in (default: true)",
+    ) orelse true;
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "instrumentation", instrumentation);
+    // One module instance shared by every import site (addOptions per
+    // module would create a second module with the same generated file,
+    // which Zig rejects: a file may belong to only one module).
+    const build_options_mod = build_options.createModule();
+
     // jxl-bits: bit-level I/O (over bitio) and field coders (leaf package).
     const bits_dep = b.dependency("bits", .{
         .target = target,
@@ -74,6 +96,9 @@ pub fn build(b: *std.Build) void {
     lib_mod.addImport("brotli", brotli_mod);
     lib_mod.addImport("bitio", bitio_mod);
     lib_mod.addImport("png", png_mod);
+    // Drives the instrumentation master switch for compilations whose
+    // root is src/root.zig (the library's own `zig build test`).
+    lib_mod.addImport("jxl_build_options", build_options_mod);
 
     const lib = b.addLibrary(.{
         .name = "jxl",
@@ -90,6 +115,10 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("brotli", brotli_mod);
     exe_mod.addImport("bitio", bitio_mod);
     exe_mod.addImport("png", png_mod);
+    // The CLI root (src/main.zig) re-exports this as `jxl_instrumentation`,
+    // which the bits.sys master-switch lookup reads through
+    // `@import("root")` — for the whole module graph of the exe.
+    exe_mod.addImport("jxl_build_options", build_options_mod);
 
     const exe = b.addExecutable(.{
         .name = "jxltool",
@@ -103,6 +132,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     dbg_mod.addImport("jxl", lib_mod);
+    dbg_mod.addImport("jxl_build_options", build_options_mod);
     const dbg_exe = b.addExecutable(.{
         .name = "jxldbg",
         .root_module = dbg_mod,
@@ -122,6 +152,7 @@ pub fn build(b: *std.Build) void {
     });
     bench_mod.addImport("jxl", lib_mod);
     bench_mod.addImport("bitio", bitio_mod);
+    bench_mod.addImport("jxl_build_options", build_options_mod);
     const bench_exe = b.addExecutable(.{
         .name = "bench-bitio",
         .root_module = bench_mod,

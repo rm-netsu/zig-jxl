@@ -6,6 +6,10 @@ const std = @import("std");
 const bitio = @import("bitio");
 const bit_io = @import("jxl").bit_io;
 
+// Root declaration for the master-switch lookup (modules/bits/src/sys.zig):
+// applies `-Dinstrumentation` to the jxl packages this benchmark links.
+pub const jxl_instrumentation = @import("jxl_build_options").instrumentation;
+
 const JxlBitReader = bit_io.BitReader;
 const JxlBitWriter = bit_io.BitWriter;
 

@@ -9,6 +9,11 @@
 //! instance — a file imported by two different modules is compiled twice
 //! and would otherwise carry two independent copies of the globals.
 //!
+//! Build-time switch: the reporting side (the [mem] lines, the big-alloc
+//! tracer) folds away at comptime when bits.sys.instrumentation is false
+//! — a non-instrumented CLI does not even mount the counter (see
+//! main.zig), so nothing here is referenced.
+//!
 //! Accuracy notes:
 //! - counts *requested* bytes (no page rounding the backing allocator
 //!   adds), so the number is a lower bound on RSS, but exact for
@@ -29,6 +34,7 @@ pub var enabled: bool = false;
 /// One `[mem]` line with the live set of the process at `stage`, through
 /// the shared bits.sys log channel (a file on Linux, stderr elsewhere).
 pub fn report(stage: []const u8) void {
+    if (!sys.instrumentation) return;
     if (!enabled) return;
     const b = live_bytes.load(.monotonic);
     const n = live_allocs.load(.monotonic);
@@ -63,7 +69,7 @@ pub const Counter = struct {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const child = self.child;
         const mem = child.vtable.alloc(child.ptr, len, alignment, ret_addr) orelse return null;
-        if (len >= 4 * 1024 * 1024) {
+        if (sys.instrumentation and len >= 4 * 1024 * 1024) {
             var buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, "[mem] big alloc {d} MiB at 0x{x}\n", .{ len / (1024 * 1024), ret_addr }) catch return mem;
             sys.logLine(line);

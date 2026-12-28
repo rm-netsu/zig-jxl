@@ -1,4 +1,6 @@
-//! Cross-platform system queries for the `--timing` instrumentation.
+//! Cross-platform system queries for the `--timing` instrumentation,
+//! plus the build-time master switch (`instrumentation` below) that
+//! every probe site in every jxl package reads.
 //!
 //! The timing profile (stage clocks, RSS probes, the memtrace log) used
 //! to issue raw Linux syscalls from four separate copies (the codec
@@ -18,8 +20,41 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+// ---------------------------------------------------------------------------
+// Build-time master switch
+// ---------------------------------------------------------------------------
+
+/// Whether the debug-instrumentation family (the `--timing` stage clocks,
+/// the RSS/memtrace reports, the `--profile` sampler, the fill tracer)
+/// exists at all in this compilation.
+///
+/// The switch is a *root-declaration convention* (the same mechanism
+/// `std.Options` uses): every probe site in every package reads it through
+/// `@import("root")`, so the *root of the final compilation* decides for
+/// the whole module graph:
+///
+/// - `jxltool` (the CLI): `src/main.zig` re-exports the `-Dinstrumentation`
+///   build option here.
+/// - the library's own `zig build test`: `src/root.zig` does the same.
+/// - a downstream consumer: declare `pub const jxl_instrumentation =
+///   false;` in your own root file to compile the instrumentation out of
+///   every jxl-* package you depend on — no build plumbing needed.
+/// - absent: defaults to enabled (the historical behavior).
+///
+/// Sites gate on it with a leading comptime branch (`if (!sys.
+/// instrumentation) return …;`), so in a disabled build the probe bodies
+/// are not even analyzed — no clocks, no syscalls, no log strings, no
+/// counters — and the `timingOn()` accessors (the runtime `--timing`
+/// switch ANDed with this constant) fold to comptime false.
+pub const instrumentation: bool = blk: {
+    const root = @import("root");
+    break :blk if (@hasDecl(root, "jxl_instrumentation")) root.jxl_instrumentation else true;
+};
+
 /// Monotonic nanoseconds since an arbitrary epoch; for deltas only.
+/// Comptime stub (0) when instrumentation is compiled out.
 pub fn monotonicNs() u64 {
+    if (!instrumentation) return 0;
     switch (builtin.os.tag) {
         .linux => {
             var ts: std.os.linux.timespec = undefined;
@@ -46,7 +81,9 @@ pub fn monotonicNs() u64 {
 }
 
 /// Peak resident set (high-water mark) in bytes; 0 when unavailable.
+/// Comptime stub (0) when instrumentation is compiled out.
 pub fn peakRssBytes() usize {
+    if (!instrumentation) return 0;
     switch (builtin.os.tag) {
         .linux => {
             var buf: [2048]u8 = undefined;
@@ -66,7 +103,9 @@ pub fn peakRssBytes() usize {
 }
 
 /// Current resident set in bytes; 0 when unavailable.
+/// Comptime stub (0) when instrumentation is compiled out.
 pub fn rssBytes() usize {
+    if (!instrumentation) return 0;
     switch (builtin.os.tag) {
         .linux => {
             // statm: size resident shared ... — resident is field 2, pages.
@@ -94,6 +133,7 @@ pub fn rssBytes() usize {
 var log_fd: ?std.posix.fd_t = null;
 
 pub fn logLine(line: []const u8) void {
+    if (!instrumentation) return;
     switch (builtin.os.tag) {
         .linux => {
             if (log_fd == null) {

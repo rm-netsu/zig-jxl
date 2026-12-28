@@ -24,6 +24,14 @@
 
 const std = @import("std");
 
+// Root declaration for compilations whose root is this file (the library's
+// own `zig build test`): re-exports the build option so the bits.sys
+// master-switch lookup (`@import("root")`, see modules/bits/src/sys.zig)
+// applies `-Dinstrumentation` to every jxl-* package in the test
+// compilation too. Lazy decls keep downstream consumers (whose root is
+// their own file) unaffected.
+pub const jxl_instrumentation = @import("jxl_build_options").instrumentation;
+
 // --- jxl-bits package -----------------------------------------------------
 pub const bits_pkg = @import("bits");
 /// Legacy alias: `jxl.base.BitReader/.BitWriter` (was base/bit_io.zig).

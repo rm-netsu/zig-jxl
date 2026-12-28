@@ -1160,7 +1160,7 @@ const FrameEncoder = struct {
         // and only wall time differs. `--timing` keeps the sequential form
         // so the per-stage profile stays additive.
         const total_group_jobs = num_passes * fd.num_groups + fd.num_dc_groups;
-        if (!timing and total_group_jobs >= 4) {
+        if (!timingOn() and total_group_jobs >= 4) {
             const Job = struct {
                 const Desc = struct {
                     min_shift: i32,
@@ -1315,8 +1315,10 @@ const FrameEncoder = struct {
         // fractions, with 0 producing the single-leaf no-sample tree.
         self.modular_options.nb_repeats = self.opts.nb_repeats_full orelse tier.nb_repeats;
         self.modular_options.nb_repeats_gather = self.opts.nb_repeats_override orelse self.opts.nb_repeats_full;
-        stream.timing = timing;
-        enc_ans.timing = timing;
+        if (sys.instrumentation) {
+            stream.timing = timing;
+            enc_ans.timing = timing;
+        }
         {
             const t = stageStart();
             defer stageEnd("tokenize:tree_tokens", t);
@@ -1434,7 +1436,7 @@ const FrameEncoder = struct {
             try stream.encodeStreamTokens(self.allocator, &self.full_image, 0, self.fd.group_dim, self.tree.items, &self.global_wp_header, &self.tokens.items[0]);
             if (!self.opts.responsive) freeStreamPlanes(&self.full_image);
             peakRssReport("tokenize:global_stream");
-            if (timing or self.group_streams.items.len < 2) {
+            if (timingOn() or self.group_streams.items.len < 2) {
                 for (self.group_streams.items) |*gs| {
                     try stream.encodeStreamTokens(self.allocator, &gs.image, gs.stream_id, self.fd.group_dim, self.tree.items, &gs.wp_header, &self.tokens.items[gs.stream_id]);
                     if (!self.opts.responsive) freeStreamPlanes(&gs.image);
@@ -1483,7 +1485,7 @@ const FrameEncoder = struct {
                 }
             }
             peakRssReport("tokenize:group_stream");
-            if (timing) {
+            if (timingOn()) {
                 var total_tokens: usize = 0;
                 var total_capacity: usize = 0;
                 for (self.tokens.items) |*tl| {
@@ -2078,7 +2080,7 @@ pub fn encodeTectonic(
             const bytes = try w.takeBytes();
             w.deinit();
             self.index.* += 1;
-            if (timing) {
+            if (timingOn()) {
                 std.debug.print("[tectonic] attempt {d} ({s}): {d} bytes\n", .{ self.index.*, label, bytes.len });
             }
             if (bytes.len < self.best_size.*) {
@@ -2226,18 +2228,30 @@ pub const PatchPhase = struct {
 
 /// Stage timing (set by the CLI `--timing` flag): per-stage milliseconds of
 /// each frame, written to stderr. Development aid for the lossless path.
+/// Every probe below folds away at comptime when the build-time switch is
+/// off (bits.sys.instrumentation — see the master-switch doc there).
 pub var timing: bool = false;
+
+/// The runtime `--timing` switch ANDed with the build-time master switch:
+/// comptime false in non-instrumented builds, so the guarded sites (the
+/// lane-choice branches, the trace prints) fold away entirely.
+inline fn timingOn() bool {
+    if (!sys.instrumentation) return false;
+    return timing;
+}
 
 fn monotonicNs() u64 {
     return sys.monotonicNs();
 }
 
 fn stageStart() ?u64 {
+    if (!sys.instrumentation) return null;
     if (!timing) return null;
     return monotonicNs();
 }
 
 fn stageEnd(name: []const u8, t0: ?u64) void {
+    if (!sys.instrumentation) return;
     if (t0 == null) return;
     const dt_ms = (monotonicNs() - t0.?) / std.time.ns_per_ms;
     std.debug.print("[timing] {s}: {d} ms\n", .{ name, dt_ms });
@@ -2247,6 +2261,7 @@ fn stageEnd(name: []const u8, t0: ?u64) void {
 /// Linux, the working-set peak on Windows) grew, tagging the stage that
 /// raised the peak — the --timing peak-RAM profile.
 fn peakRssReport(stage: []const u8) void {
+    if (!sys.instrumentation) return;
     if (!timing) return;
     const hwm = sys.peakRssBytes();
     if (hwm == 0) return;
@@ -2259,6 +2274,7 @@ fn peakRssReport(stage: []const u8) void {
 var rss_hwm: usize = 0;
 
 fn stageEndRss(name: []const u8, t0: ?u64) void {
+    if (!sys.instrumentation) return;
     stageEnd(name, t0);
     peakRssReport(name);
     memtrace.report(name);
@@ -2267,8 +2283,9 @@ fn stageEndRss(name: []const u8, t0: ?u64) void {
 /// Peak resident set of this process in KiB, or 0 when unavailable
 /// (bits.sys: VmHWM on Linux, the working-set peak on Windows). Reported
 /// under `--timing` so the resource profile needs no external
-/// /usr/bin/time harness.
+/// /usr/bin/time harness. Comptime 0 in non-instrumented builds.
 pub fn peakRssKib() usize {
+    if (!sys.instrumentation) return 0;
     return sys.peakRssBytes() / 1024;
 }
 

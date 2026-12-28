@@ -3,6 +3,10 @@
 const std = @import("std");
 const jxl = @import("jxl");
 
+// Root declaration for the master-switch lookup (modules/bits/src/sys.zig):
+// applies `-Dinstrumentation` to the jxl packages this tool links.
+pub const jxl_instrumentation = @import("jxl_build_options").instrumentation;
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;

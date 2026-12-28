@@ -154,3 +154,12 @@ numbers alone cannot give. The entropy histogram build breaks down
 into `hist:*`/`hc:*` sub-stages, the frame write into `wf:*`
 sub-stages, and the encode ends with a single `peak-rss` line
 (getrusage ru_maxrss).
+
+Build-time switch: the whole instrumentation family (`--timing`,
+`--profile`, memtrace) is compiled in by default; a build with
+`-Dinstrumentation=false` (see README) folds every probe away at
+comptime — the flags are then rejected with a clear error, the
+counting allocator is not mounted, and nothing writes `/tmp` logs.
+Codestreams are byte-identical either way. The same switch also
+governs library consumers: declare `pub const jxl_instrumentation =
+false;` in your root file (see `modules/bits/src/sys.zig`).
