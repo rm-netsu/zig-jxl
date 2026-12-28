@@ -114,9 +114,9 @@ const Profiler = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    // Counting-allocator wrapper: powers the `--timing` live-set reports
-    // (see codec/memtrace.zig); the counter itself is always mounted so
-    // the reports can be toggled at run time by the CLI flag. In a
+    // Counting-allocator wrapper: powers the `--memtrace` live-set
+    // reports (see codec/memtrace.zig); the counter itself is always
+    // mounted so the reports can be toggled at run time by the CLI flag. In a
     // non-instrumented build the wrapper is not mounted at all — every
     // allocation goes straight to the backing allocator with zero
     // counting overhead.
@@ -429,6 +429,20 @@ fn encodeCommand(
                 return error.InstrumentationCompiledOut;
             }
             jxl.codec.encoder.timing = true;
+        } else if (std.mem.eql(u8, arg, "--memtrace")) {
+            // Memory tracing is its own instrumentation class (see
+            // codec/memtrace.zig): the live-set reports and the big-alloc
+            // tracer answer "what is alive, and who allocated it", while
+            // --timing owns the stage clocks and RSS points. Independent
+            // — neither flag implies the other.
+            if (!instrumentation) {
+                try stderr.print(
+                    "error: this build has the debug instrumentation compiled out (build with -Dinstrumentation=true for --memtrace)\n",
+                    .{},
+                );
+                try stderr.flush();
+                return error.InstrumentationCompiledOut;
+            }
             jxl.codec.memtrace.enabled = true;
         } else if (std.mem.eql(u8, arg, "--profile")) {
             if (!instrumentation or !profile_supported) {

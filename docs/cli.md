@@ -24,6 +24,13 @@ jxltool encode <input.pnm|input.png> <output.jxl> [--group-size-shift 0..3]
                                        # the writeFrame sub-stages are
                                        # timed too; ends with one
                                        # peak-rss line)
+                  [--memtrace]         # memory tracing, a separate
+                                       # instrumentation class from
+                                       # --timing: live-set reports
+                                       # (requested bytes alive at each
+                                       # stage) and the >=4 MiB
+                                       # big-alloc tracer, to
+                                       # /tmp/zjxl-mem.log
                   [--profile]          # sampling CPU profiler (1 kHz
                                        # ITIMER_PROF): prints a
                                        # "count address" histogram of
@@ -147,13 +154,20 @@ the palette options mirror cjxl's `--modular_palette_colors` /
 patch search, global transforms, per-group transforms, tree training +
 tokenization, entropy coding) to stderr — a development aid for profiling
 the lossless path. It also reports the process RSS high-water mark each
-time a stage raises it, and writes one `[mem] live at <stage>` line per
-stage (requested live bytes of the process, measured by a counting
-allocator) to `/tmp/zjxl-mem.log` — the attribution that peak-RSS
-numbers alone cannot give. The entropy histogram build breaks down
+time a stage raises it. The entropy histogram build breaks down
 into `hist:*`/`hc:*` sub-stages, the frame write into `wf:*`
 sub-stages, and the encode ends with a single `peak-rss` line
 (getrusage ru_maxrss).
+
+`--memtrace` is the memory-tracing class, deliberately *not* part of
+`--timing`: the stage clocks answer "where does the time go", the
+memory tracer "what is alive, and who allocated it". It writes one
+`[mem] live at <stage>` line per stage (requested live bytes of the
+process, measured by a counting allocator) plus one `[mem] big alloc`
+line per allocation of 4 MiB or more (with its call site), to
+`/tmp/zjxl-mem.log` on Linux (stderr elsewhere) — the attribution that
+peak-RSS numbers alone cannot give. The flags are independent: neither
+implies the other, and `--timing --memtrace` combines both profiles.
 
 Build-time switch: the whole instrumentation family (`--timing`,
 `--profile`, memtrace) is compiled in by default; a build with

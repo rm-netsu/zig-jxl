@@ -1,8 +1,15 @@
-//! Counting-allocator instrumentation for the `--timing` profile: tracks
-//! the requested live bytes (and the live allocation count) of the whole
-//! CLI process, so each stage report can show what is actually alive at
-//! that point (a high-water mark alone cannot attribute the footprint to
-//! a stage because it never comes down).
+//! Counting-allocator instrumentation for the `--memtrace` profile:
+//! tracks the requested live bytes (and the live allocation count) of
+//! the whole CLI process, so each stage report can show what is actually
+//! alive at that point (a high-water mark alone cannot attribute the
+//! footprint to a stage because it never comes down).
+//!
+//! Memory tracing is its own instrumentation class, with its own CLI
+//! flag: `--memtrace` (this module's live-set reports and the big-alloc
+//! tracer) is independent of `--timing` (the stage clocks and RSS
+//! points) — the two profiles answer different questions and neither
+//! implies the other. Build-time, both classes fold away together
+//! through the single master switch (below).
 //!
 //! The counter sits in this package (the lib module) and is re-exported
 //! through `root.zig`, so the CLI front-end and the encoder share one
@@ -27,8 +34,10 @@ const sys = @import("bits").sys;
 var live_bytes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 var live_allocs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
-/// Whether the stage reports print. Tied to the `--timing` flag the same
-/// way the other `[timing]` traces are.
+/// Whether the `[mem]` reports and the big-alloc tracer print: set by the
+/// `--memtrace` CLI flag (a separate instrumentation class from
+/// `--timing` — memory tracing, not stage clocks). Nothing memory-
+/// tracing prints or logs unless this is on.
 pub var enabled: bool = false;
 
 /// One `[mem]` line with the live set of the process at `stage`, through
@@ -69,7 +78,13 @@ pub const Counter = struct {
         const self: *Counter = @ptrCast(@alignCast(ctx));
         const child = self.child;
         const mem = child.vtable.alloc(child.ptr, len, alignment, ret_addr) orelse return null;
-        if (sys.instrumentation and len >= 4 * 1024 * 1024) {
+        // The big-alloc tracer: fires only under the runtime `--memtrace`
+        // flag (the `sys.instrumentation` term keeps the whole branch —
+        // format machinery included — out of non-instrumented builds at
+        // comptime). It used to log on every instrumented run, flag or
+        // not, silently growing /tmp/zjxl-mem.log; now the file appears
+        // only when memory tracing is asked for.
+        if (sys.instrumentation and enabled and len >= 4 * 1024 * 1024) {
             var buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, "[mem] big alloc {d} MiB at 0x{x}\n", .{ len / (1024 * 1024), ret_addr }) catch return mem;
             sys.logLine(line);
