@@ -80,11 +80,14 @@ through `@import("root")` — the same convention `std.Options` uses —
 so the root of the *final compilation* decides for the whole module
 graph:
 
-- absent (the default): instrumentation enabled;
-- `pub const jxl_instrumentation = false;` declared in the consuming
-  root: every probe site folds away at comptime (the probe bodies are
-  not even analyzed — no clocks, no syscalls, no log strings).
+- absent (the default): instrumentation disabled — the lean form;
+- `pub const jxl_instrumentation = true;` declared in the consuming
+  root: the probes are compiled in (`= false;` is the same as absent,
+  spelled out);
+- either way, a disabled build folds every probe site away at comptime
+  (the probe bodies are not even analyzed — no clocks, no syscalls,
+  no log strings).
 
 The repo's own CLI/tests wire it to `-Dinstrumentation` (see the root
-`build.zig`); downstream users only need the root declaration, no
-build plumbing.
+`build.zig`; default: off); downstream users only need the root
+declaration, no build plumbing.

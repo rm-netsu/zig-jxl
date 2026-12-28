@@ -5,20 +5,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // Build-time master switch of the debug-instrumentation family (the
-    // `--timing` stage clocks and RSS points, the memtrace live-set
+    // `--timing` stage clocks and RSS points, the `--memtrace` live-set
     // reports and big-alloc tracer, the `--profile` sampling profiler,
-    // the fill tracer). Default: enabled — the historical behavior, and
-    // the CLI flags keep working. With `-Dinstrumentation=false` every
-    // probe site folds away at comptime (see modules/bits/src/sys.zig:
-    // the root-declaration lookup), the CLI rejects `--timing`/
-    // `--profile` with a clear error, and the counting allocator is not
-    // mounted: no clocks, no /tmp log files, no strings, no per-alloc
-    // counting overhead. The produced codestreams are byte-identical.
+    // the fill tracer). Default: disabled — a plain `zig build` is the
+    // lean form. With `-Dinstrumentation=true` the family is compiled in
+    // and the CLI flags work; otherwise every probe site folds away at
+    // comptime (see modules/bits/src/sys.zig: the root-declaration
+    // lookup), the CLI rejects `--timing`/`--memtrace`/`--profile` with a
+    // clear error, and the counting allocator is not mounted: no
+    // clocks, no /tmp log files, no strings, no per-alloc counting
+    // overhead. The produced codestreams are byte-identical.
     const instrumentation = b.option(
         bool,
         "instrumentation",
-        "compile the debug instrumentation family (--timing/--profile, memtrace) in (default: true)",
-    ) orelse true;
+        "compile the debug instrumentation family (--timing/--memtrace/--profile) in (default: false)",
+    ) orelse false;
     const build_options = b.addOptions();
     build_options.addOption(bool, "instrumentation", instrumentation);
     // One module instance shared by every import site (addOptions per

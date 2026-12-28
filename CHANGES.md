@@ -66,6 +66,7 @@ How to read the identifiers used below and inside the devlogs:
 | 2026-12-28 | [u24 dedup-table entries](devlog/2026-12-28-u24-dedup-entries.md) | — gather-phase dedup entries packed 3 bytes wide with in-place widening: −8..16 MiB gather-peak RAM, bit-identical |
 | 2026-12-28 | [instrumentation build switch](devlog/2026-12-28-instrumentation-build-switch.md) | — `-Dinstrumentation=false` compiles the `--timing`/`--profile`/memtrace family out (comptime-folded probes, no clocks/logs/strings/counting allocator, flags rejected; byte-identical codestreams); root-decl switch for library consumers; fixes the default Windows build broken by the profiler round |
 | 2026-12-28 | [--memtrace: a flag of its own](devlog/2026-12-28-memtrace-flag.md) | — memory tracing (live-set reports + the ≥4 MiB big-alloc tracer, `/tmp/zjxl-mem.log`) split from `--timing` into `--memtrace`; the tracer no longer logs unflagged runs; flags independent, codestreams byte-identical |
+| 2026-12-28 | [instrumentation off by default](devlog/2026-12-28-instrumentation-default-off.md) | — a plain build is the lean form at every level: `-Dinstrumentation` defaults to false and the root-decl convention defaults to absent=off (opt in with `pub const jxl_instrumentation = true;`); tests 206/206 both ways, module suites green folded, the default binary carries zero instrumentation strings/symbols, Windows compiles both ways |
 
 ## Housekeeping
 

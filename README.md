@@ -77,18 +77,20 @@ devlog/      per-change engineering reports — one atomic file per logical
 ## Build
 
 ```
-zig build            # library + jxltool (packages: jxl-bits, jxl-entropy,
-                     # jxl-modular, jxl-headers, jxl-patches — each with
-                     # its own `zig build test`; PNG I/O via the zig-png
+zig build            # library + jxltool, instrumentation off by default
+                     # (packages: jxl-bits, jxl-entropy, jxl-modular,
+                     # jxl-headers, jxl-patches — each with its own
+                     # `zig build test`; PNG I/O via the zig-png
                      # dependency, pinned in build.zig.zon)
 zig build test       # 206 tests (see docs/validation.md)
 zig build -Doptimize=ReleaseFast   # release build (the Debug default is
                      # ~5x slower at identical output)
-zig build -Dinstrumentation=false  # compile the debug instrumentation
-                     # family (--timing/--profile, memtrace) out: no
-                     # clocks, no log files, no counting allocator; the
-                     # codestreams are byte-identical (see
-                     # devlog/2026-12-28-instrumentation-build-switch.md)
+zig build -Dinstrumentation=true   # compile the debug instrumentation
+                     # family (--timing/--memtrace/--profile) in; a plain
+                     # build is already the lean form — no clocks, no
+                     # log files, no counting allocator, and the
+                     # codestreams are byte-identical either way (see
+                     # devlog/2026-12-28-instrumentation-default-off.md)
 ```
 
 ## Quick start

@@ -170,10 +170,11 @@ peak-RSS numbers alone cannot give. The flags are independent: neither
 implies the other, and `--timing --memtrace` combines both profiles.
 
 Build-time switch: the whole instrumentation family (`--timing`,
-`--profile`, memtrace) is compiled in by default; a build with
-`-Dinstrumentation=false` (see README) folds every probe away at
-comptime — the flags are then rejected with a clear error, the
-counting allocator is not mounted, and nothing writes `/tmp` logs.
-Codestreams are byte-identical either way. The same switch also
-governs library consumers: declare `pub const jxl_instrumentation =
-false;` in your root file (see `modules/bits/src/sys.zig`).
+`--memtrace`, `--profile`) is compiled out by default — a plain
+`zig build` is the lean form. A build with `-Dinstrumentation=true`
+(see README) compiles the family in; without it the flags are
+rejected with a clear error, the counting allocator is not mounted,
+and nothing writes `/tmp` logs. Codestreams are byte-identical
+either way. The same switch also governs library consumers: declare
+`pub const jxl_instrumentation = true;` in your root file to opt in
+(see `modules/bits/src/sys.zig`).

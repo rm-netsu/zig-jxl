@@ -37,9 +37,12 @@ const builtin = @import("builtin");
 ///   build option here.
 /// - the library's own `zig build test`: `src/root.zig` does the same.
 /// - a downstream consumer: declare `pub const jxl_instrumentation =
-///   false;` in your own root file to compile the instrumentation out of
+///   true;` (or `= false;`) in your own root file to pick the form for
 ///   every jxl-* package you depend on — no build plumbing needed.
-/// - absent: defaults to enabled (the historical behavior).
+/// - absent: defaults to disabled — instrumentation is opt-in. (The
+///   convention debuted 2026-12-28 defaulting to enabled, the historical
+///   behavior; flipped to disabled the same day: a plain build of
+///   anything should be the lean form.)
 ///
 /// Sites gate on it with a leading comptime branch (`if (!sys.
 /// instrumentation) return …;`), so in a disabled build the probe bodies
@@ -48,7 +51,7 @@ const builtin = @import("builtin");
 /// switch ANDed with this constant) fold to comptime false.
 pub const instrumentation: bool = blk: {
     const root = @import("root");
-    break :blk if (@hasDecl(root, "jxl_instrumentation")) root.jxl_instrumentation else true;
+    break :blk if (@hasDecl(root, "jxl_instrumentation")) root.jxl_instrumentation else false;
 };
 
 /// Monotonic nanoseconds since an arbitrary epoch; for deltas only.
